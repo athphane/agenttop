@@ -27,7 +27,9 @@ fn field(caption: impl Into<String>, value: impl Into<String>) -> El {
 }
 
 fn section(t: impl Into<String>) -> El {
-    text(t.into()).font(sans(15.0, 600.0)).color(ink())
+    text(t.into().to_uppercase())
+        .font(sans(13.0, 500.0).tracking(2.2))
+        .color(ink())
 }
 
 pub fn view(s: &State) -> El {
@@ -217,7 +219,7 @@ fn stats(s: &State, x: &Session) -> El {
                 .w_full()
                 .h(5.0)
                 .radius(2.0)
-                .fill(Color::srgb(0x3a3a40))
+                .fill(Color::srgb(0x3a2d20))
                 .child(
                     el().h(5.0)
                         .grow(frac.max(0.0001))
@@ -249,7 +251,7 @@ fn stats(s: &State, x: &Session) -> El {
                     } else if matches!(e.kind, "tool" | "done") {
                         accent()
                     } else {
-                        Color::srgb(0x64646d)
+                        Color::srgb(0x6a5640)
                     },
                     5.0,
                 ))
@@ -308,8 +310,8 @@ fn process(s: &State, h: &Host) -> El {
         .py(15.0)
         .gap(10.0)
         .child(
-            text(format!("{} · {}", h.agent, h.origin))
-                .font(sans(18.0, 600.0))
+            text(format!("{} · {}", h.agent, h.origin).to_uppercase())
+                .font(sans(15.0, 500.0).tracking(2.2))
                 .color(ink())
                 .wrap(),
         )
@@ -451,7 +453,7 @@ fn action_list(s: &State, x: &Session, files: bool) -> El {
                     "No commands in the recent log."
                 },
                 13.0,
-                Color::srgb(0xababaf),
+                Color::srgb(0xae977a),
             )
             .wrap(),
         )
@@ -489,7 +491,7 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
     } else if a.outcome == "Running" {
         accent()
     } else {
-        Color::srgb(0xbdc7cf)
+        Color::srgb(0xd8c6a4)
     };
     let status = match f {
         Some(f) => format!(
@@ -508,7 +510,7 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
                 gold()
             },
         ),
-        None => (a.command.clone(), Color::srgb(0xe4f2ec)),
+        None => (a.command.clone(), Color::srgb(0xf3e6cc)),
     };
     let home = &s.frame.home;
     let place = format!(
@@ -527,7 +529,7 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
             .child(mono(
                 fmt::clock(a.at, "%d %b  %H:%M:%S"),
                 11.0,
-                Color::srgb(0xa8a8b1),
+                Color::srgb(0xa58e6e),
             ))
             .child(el().grow(1.0))
             .child(text(status).font(sans(12.0, 500.0)).color(status_color)),
@@ -540,14 +542,14 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
     });
     if open && f.is_some() && !a.command.is_empty() {
         body = body.child(
-            mono(a.command.clone(), 12.0, Color::srgb(0xc5d3cd))
+            mono(a.command.clone(), 12.0, Color::srgb(0xdcc8a4))
                 .w_full()
                 .wrap_anywhere()
                 .selectable(true),
         );
     }
     let toggle_key = key.clone();
-    let place_el = mono(place, 11.0, Color::srgb(0x9e9ea6))
+    let place_el = mono(place, 11.0, Color::srgb(0x9c8669))
         .grow(1.0)
         .min_w(0.0);
     body = body.child(
@@ -583,17 +585,17 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
                 a.code.map_or(String::new(), |c| format!(" (exit {c})"))
             ),
             12.0,
-            Color::srgb(0xbdbdc3),
+            Color::srgb(0xc9b38f),
         ));
     }
     col()
         .key(format!("action-{key}"))
         .w_full()
         .fill(if selected {
-            Color::srgb(0x15362f)
+            Color::srgb(0x3a2a12)
         } else {
             Color::TRANSPARENT
         })
-        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(0x343438))
+        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(0x2e2419))
         .child(body)
 }

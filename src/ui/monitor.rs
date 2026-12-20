@@ -77,7 +77,7 @@ pub fn summary(s: &State, slim: bool, compact: bool) -> El {
                 .child(dot(accent(), 7.0))
                 .child(label(format!("{working} working"), 13.0, ink()))
                 .child(el().grow(1.0))
-                .child(dot(Color::srgb(0x898991), 7.0))
+                .child(dot(Color::srgb(0x8c7759), 7.0))
                 .child(dim(format!("{idle} idle"))),
         )
         .child(
@@ -122,7 +122,7 @@ fn graph_value(cpu: bool, v: f64) -> String {
 }
 
 fn graph(s: &State, cpu: bool) -> El {
-    let tint = if cpu { accent() } else { Color::srgb(0x85b5fa) };
+    let tint = if cpu { accent() } else { Color::srgb(0xf2e2c2) };
     let end = s.history.last().map_or(0, |x| x.at);
     let span = s.span;
     let values: Vec<(i64, f64)> = s
@@ -145,7 +145,7 @@ fn graph(s: &State, cpu: bool) -> El {
         (peak / step).ceil().max(1.0) * step
     };
     let current = values.last().map(|v| v.1);
-    let caption = |t: String| mono(t, 11.0, Color::srgb(0xa6a6ae));
+    let caption = |t: String| mono(t, 11.0, Color::srgb(0xa58e6e));
     let hover = s.hover.filter(|(m, _)| *m == cpu).and_then(|(_, frac)| {
         let target = end as f64 - span as f64 * (1.0 - frac as f64);
         values
@@ -159,7 +159,7 @@ fn graph(s: &State, cpu: bool) -> El {
         let mut shape = Shape::new();
         for i in 0..3 {
             let y = (3.0 + ph * i as f32 / 2.0).floor() + 0.5;
-            shape = shape.line([0.0, y], [w, y], 1.0, LineCap::Butt, Color::srgb(0x343438));
+            shape = shape.line([0.0, y], [w, y], 1.0, LineCap::Butt, Color::srgb(0x2e2419));
         }
         let mut run: Vec<[f32; 2]> = Vec::new();
         let mut prev = 0i64;
@@ -184,7 +184,7 @@ fn graph(s: &State, cpu: bool) -> El {
         }
         if let Some((frac, _)) = hover {
             let x = 4.0 + pw * frac;
-            shape = shape.line([x, 0.0], [x, h], 1.0, LineCap::Butt, Color::srgb(0x808084));
+            shape = shape.line([x, 0.0], [x, h], 1.0, LineCap::Butt, Color::srgb(0x8a7354));
         }
         shape
     })
@@ -224,7 +224,7 @@ fn graph(s: &State, cpu: bool) -> El {
                 .h(24.0)
                 .px(8.0)
                 .radius(4.0)
-                .fill(Color::srgb(0x39393c))
+                .fill(Color::srgb(0x3a2d20))
                 .items_center()
                 .child(mono(tip, 12.0, ink())),
         );
@@ -251,7 +251,7 @@ fn graph(s: &State, cpu: bool) -> El {
                         format!("Peak {}", graph_value(cpu, peak))
                     },
                     12.0,
-                    Color::srgb(0xa6a6ae),
+                    Color::srgb(0xa58e6e),
                 )),
         )
         .child(
@@ -266,13 +266,13 @@ fn graph(s: &State, cpu: bool) -> El {
                 .child(label(
                     if span == 60 { "60s ago" } else { "5m ago" },
                     12.0,
-                    Color::srgb(0xa6a6ae),
+                    Color::srgb(0xa58e6e),
                 ))
                 .child(el().grow(1.0))
                 .child(label(
                     if end > 0 { fmt::hms(end) } else { "—".into() },
                     12.0,
-                    Color::srgb(0xa6a6ae),
+                    Color::srgb(0xa58e6e),
                 )),
         )
 }

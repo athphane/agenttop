@@ -1,5 +1,6 @@
 //! The Agenttop window, drawn with Rune.
 
+mod backdrop;
 mod demo;
 mod fmt;
 mod inspector;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use rune::{AppSpec, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{AppSpec, Color, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 
 use self::theme::*;
 use crate::sampler::{Frame, Host, Sampler, Session};
@@ -535,12 +536,14 @@ pub fn vrule() -> El {
     el().w(1.0).h_full().fill(rule())
 }
 
+/// Smoked glass with a top-lit hairline rim.
 pub fn panel() -> El {
     col()
         .fill(panel_bg())
-        .border(1.0, rule())
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .border_gradient(1.0, Color::srgba(0xd8ae7055), Color::srgba(0xd8ae7014))
+        .radius(4.0)
+        .clip_rounded(4.0)
+        .backdrop_blur(14.0)
 }
 
 /// A text button with an optional outline.
@@ -550,31 +553,31 @@ pub fn button(key: &str, caption: impl Into<String>, marked: bool, outlined: boo
         .key(key.to_string())
         .role("button")
         .label(caption.clone())
-        .h(32.0)
-        .px(11.0)
+        .h(28.0)
+        .px(12.0)
         .items_center()
         .justify_center()
-        .radius(5.0)
+        .radius(14.0)
         .border(
             1.0,
             if outlined {
                 border_soft()
             } else {
-                rune::Color::TRANSPARENT
+                Color::TRANSPARENT
             },
         )
         .hover_fill(hover_bg())
         .press_fill(press_bg())
         .cursor(Cursor::Pointer)
         .focusable(true)
-        .child(text(caption).font(sans(13.0, 500.0)).color(if marked {
-            accent()
-        } else {
-            button_ink()
-        }))
+        .child(
+            text(caption.to_uppercase())
+                .font(micro(10.0))
+                .color(if marked { accent() } else { button_ink() }),
+        )
 }
 
-/// A flat tab with an accent underline when marked.
+/// A flat tab with a lit underline when marked.
 pub fn tab(key: &str, caption: impl Into<String>, marked: bool, height: f32) -> El {
     let caption = caption.into();
     col()
@@ -585,22 +588,28 @@ pub fn tab(key: &str, caption: impl Into<String>, marked: bool, height: f32) -> 
         .h(height)
         .px(11.0)
         .items_center()
-        .radius(5.0)
+        .radius(3.0)
         .hover_fill(hover_bg())
         .cursor(Cursor::Pointer)
         .focusable(true)
         .child(el().grow(1.0))
-        .child(text(caption).font(sans(13.0, 500.0)).color(if marked {
-            accent()
-        } else {
-            button_ink()
-        }))
+        .child(
+            text(caption.to_uppercase())
+                .font(micro(10.0))
+                .color(if marked { accent() } else { button_ink() }),
+        )
         .child(el().grow(1.0))
-        .child(el().h(2.0).w_full().fill(if marked {
-            accent()
-        } else {
-            rune::Color::TRANSPARENT
-        }))
+        .child(
+            el().h(2.0)
+                .w_full()
+                .radius(1.0)
+                .fill(if marked { accent() } else { Color::TRANSPARENT })
+                .shadow(
+                    0.0,
+                    if marked { 10.0 } else { 0.0 },
+                    Color::srgba(0xf5b83dc0),
+                ),
+        )
 }
 
 // ---- Window -----------------------------------------------------------------------------
@@ -609,19 +618,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
     let slim = w < 1120.0;
     let compact = h < 730.0;
-    let gutter = if slim { 14.0 } else { 22.0 };
+    let gutter = if slim { 30.0 } else { 38.0 };
     let mut body = col()
+        .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(window_bg())
-        .padding(gutter)
-        .gap(if compact { 10.0 } else { 16.0 });
+        .px(gutter)
+        .pt(18.0)
+        .pb(34.0)
+        .gap(if compact { 10.0 } else { 14.0 });
     body = body.child(header(s, slim));
     if !s.orbit() {
         body = body.child(monitor::summary(s, slim, compact));
     }
     let main = if s.orbit() {
-        panel()
+        col()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
@@ -634,7 +645,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(monitor::table(s, cx, w))
     };
     let inspector_w = if s.orbit() {
-        (w * 0.358).min(470.0)
+        (w * 0.33).min(440.0)
     } else if slim {
         300.0
     } else {
@@ -649,19 +660,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(main)
             .child(panel().w(inspector_w).h_full().child(inspector::view(s))),
     );
-    body.child(footer(s, slim))
+    body = body.child(footer(s, slim));
+    let f = &s.frame;
+    let procs: usize = f.hosts.iter().map(|h| h.members.len()).sum();
+    el().w_full()
+        .h_full()
+        .fill(window_bg())
+        .child(backdrop::view(
+            w,
+            h,
+            s.elapsed as f32,
+            format!("AGENT ARCHIVE INDEX 01.20     {:02}", f.sessions.len()),
+            format!("AGENTTOP.ARCHIVAL     {procs} PROC     LOCAL INTEL UNIT"),
+        ))
+        .child(body)
 }
 
 fn header(s: &State, slim: bool) -> El {
-    let host = s.host.as_str();
+    let host = s.host.to_uppercase();
     let (status, color) = if !s.problem.is_empty() {
-        (s.problem.clone(), danger())
+        (s.problem.to_uppercase(), danger())
     } else if s.paused {
-        ("Paused".into(), amber())
+        ("PAUSED".into(), amber())
     } else if s.connected || s.demo {
-        ("Live · 1s".into(), accent())
+        ("LIVE · 1S".into(), accent())
     } else {
-        ("Connecting…".into(), accent())
+        ("CONNECTING".into(), accent())
     };
     let _ = slim;
     row()
@@ -669,23 +693,37 @@ fn header(s: &State, slim: bool) -> El {
         .items_center()
         .gap(11.0)
         .child(logo())
-        .child(text("Agenttop").font(sans(21.0, 700.0)).color(ink()))
-        .child(label("/", 18.0, muted()))
-        .child(mono(host, 13.0, muted()).max_w(165.0).truncate())
+        .child(
+            text("AGENTTOP")
+                .font(sans(17.0, 500.0).tracking(4.0))
+                .color(ink()),
+        )
+        .child(text("/").font(micro(11.0)).color(faint()))
+        .child(
+            text(host)
+                .font(micro(10.0))
+                .color(muted())
+                .max_w(180.0)
+                .truncate(),
+        )
         .child(el().grow(1.0))
-        .child(tab("orbit", "Orbit", s.orbit(), 36.0).on_press(|s: &mut State| s.mode(true)))
-        .child(tab("monitor", "Monitor", !s.orbit(), 36.0).on_press(|s: &mut State| s.mode(false)))
-        .child(el().w(1.0).h(22.0).fill(rule()))
-        .child(dot(color, 7.0))
-        .child(label(
-            status,
-            13.0,
-            if s.problem.is_empty() {
-                ink()
-            } else {
-                danger()
-            },
+        .child(tab("orbit", "Archive", s.orbit(), 32.0).on_press(|s: &mut State| s.mode(true)))
+        .child(tab("monitor", "Monitor", !s.orbit(), 32.0).on_press(|s: &mut State| s.mode(false)))
+        .child(el().w(1.0).h(18.0).fill(rule()))
+        .child(el().size(7.0, 7.0).radius(3.5).fill(color).shadow(
+            0.0,
+            10.0,
+            Color { a: 0.9, ..color },
         ))
+        .child(
+            text(status)
+                .font(micro(10.0))
+                .color(if s.problem.is_empty() {
+                    ink()
+                } else {
+                    danger()
+                }),
+        )
         .child(
             button(
                 "pause",
@@ -706,31 +744,24 @@ fn header(s: &State, slim: bool) -> El {
         )
 }
 
-/// The app mark: a ring of three nodes around a hub.
+/// The app mark: a lit node inside a ring of glyph points.
 fn logo() -> El {
     rune::canvas_with(|[w, h], _| {
         let (cx, cy, r) = (w / 2.0, h / 2.0, w.min(h) / 2.0);
-        let mut shape =
-            rune::Shape::new().fill(theme::circle(cx, cy, r, 40), rune::Color::srgb(0x1b2a27));
-        shape = shape.stroke(theme::ring(cx, cy, r * 0.62, 48), 1.6, accent());
-        for i in 0..3 {
-            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 3.0;
-            let (px, py) = (cx + r * 0.62 * a.cos(), cy + r * 0.62 * a.sin());
-            shape = shape.line(
-                [cx, cy],
-                [px, py],
-                1.2,
-                rune::LineCap::Round,
-                rune::Color::srgb(0x458f80),
-            );
+        let mut shape = rune::Shape::new();
+        shape = shape.stroke(theme::ring(cx, cy, r * 0.62, 48), 1.2, accent());
+        for i in 0..8 {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 8.0;
+            let (px, py) = (cx + r * 0.86 * a.cos(), cy + r * 0.86 * a.sin());
             shape = shape.fill(
-                theme::circle(px, py, r * 0.17, 16),
-                if i == 0 { amber() } else { accent() },
+                theme::circle(px, py, r * 0.07, 10),
+                if i == 0 { glow() } else { tan() },
             );
         }
-        shape.fill(theme::circle(cx, cy, r * 0.16, 16), ink())
+        shape.fill(theme::circle(cx, cy, r * 0.2, 16), glow())
     })
-    .size(34.0, 34.0)
+    .size(30.0, 30.0)
+    .drop_shadow(0.0, 0.0, 10.0, Color::srgba(0xf5b83dc0))
     .a11y_hidden()
 }
 
@@ -738,7 +769,7 @@ fn footer(s: &State, slim: bool) -> El {
     let f = &s.frame;
     let procs: usize = f.hosts.iter().map(|h| h.members.len()).sum();
     let cpu = f.cpu.map_or("—".to_string(), |c| format!("{c:.1}% CPU"));
-    let caption = |t: String| label(t, 12.0, muted());
+    let caption = |t: String| text(t.to_uppercase()).font(micro(9.0)).color(muted());
     if s.orbit() {
         return row()
             .w_full()
@@ -752,7 +783,7 @@ fn footer(s: &State, slim: bool) -> El {
                 if slim {
                     "Up to 48 logged actions per session"
                 } else {
-                    "Center shows up to 48 actions for the selected session"
+                    "Ring shows up to 48 actions for the selected session"
                 }
                 .into(),
             ));

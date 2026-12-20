@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Agenttop
+GenericName=AI Agent Monitor
+Comment=Inspect local coding sessions and resource usage
+Exec="@APP@/agenttop"
+Icon=@APP@/agenttop.svg
+Categories=System;Monitor;
+Keywords=AI;Codex;Claude;Agents;Processes;
+Terminal=false

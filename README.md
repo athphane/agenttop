@@ -1,0 +1,48 @@
+# Agenttop
+
+A local desktop monitor for Linux coding agents. Launch **Agenttop** from the KDE application menu or run `agenttop`. Close the window to stop its sampler. It runs as your user, with no daemon, browser, account or network listener.
+
+## Orbit and the inspector
+
+**Orbit** opens first. Click any polygon to select that session. Its shape is stable for that session ID. Moving polygons and traveling dots indicate working agents. A pulse marks a new observed action. The center traces a family of twisted polar curves. More file operations change the number of lobes, and more actions add curves. Read up to 48 actions clockwise starting at twelve. The outer agents show the latest 16 each. Green represents a shell command, gold a write target, blue a read, and red a failure. A command with a possible write uses gold. A gold mark alone does not confirm a successful edit.
+
+- **Commands** shows sampled running commands first, then recent logged calls, with time, working directory and outcome. Expand **Details** to select and copy the displayed command. The command display is read-only.
+- **Files** lists reads, edits, writes, moves and deletes where the tool reported a file. A completed tool result confirms that the tool reported success. **Inferred** marks possible shell targets such as redirections, tee, sed -i and file copies. Open Details for the associated command. Relative paths use the displayed working directory. Shell substitutions, scripts, changing directories within a command and tools that write indirectly can defeat this inference.
+- **Stats** shows tokens, events and process group resources. **Monitor** returns to the table and charts. Each inspector has its own filter for commands or file paths.
+
+## Using the window
+
+- **Sessions** lists open Codex and Claude Code logs and process-only agents. Select a session to see its model, project, reported branch, context, tokens and recent events. Click a column to sort. **Working** filters active turns.
+- **Activity** combines the last 60 observed events per open session, newest first. Filter by tool name, project or provider. Closing a session removes it from the monitor.
+- **Processes** groups each agent with its children. Select a group to see individual PIDs, CPU and resident memory. The inspector links sessions and their process group.
+- **Ctrl+F** filters the table. **Esc** clears a focused filter. **Up** and **Down** move the selection. **Space** freezes the display while the sampler continues. Resuming jumps to the newest sample.
+- The charts cover all detected agent groups, independent of table filters. Hover to read samples. Switch between the last minute and five minutes. History starts when the window opens.
+
+## What the numbers mean
+
+The Python sampler checks the current user's Linux process table every second. CPU is the change in user and system CPU time. One fully busy logical CPU is 100%. New processes need two samples for a CPU delta. Very short processes may be missed. RSS sums resident pages across processes, so shared library pages can count more than once. A server with multiple sessions contributes its group to totals once. Per-session CPU and memory cannot be separated inside a shared process.
+
+**Working** means a recent turn or tool event with no subsequent completion. **Quiet** means five minutes have passed without another event. **Idle** means a turn completed or stopped. **Running** is a live process without a matched transcript. **Unknown** means the log lacks a recognized state. A dash indicates an unavailable value.
+
+Codex sessions are identified by open rollout files. Claude Code can also be matched by a live PID marker under the Claude configuration directory or an explicit session ID. The sampler reads the first record and up to 4 MiB of recent records initially, then follows new lines. An older model, branch, token count or event may be missing. Context is based on the most recently reported request. Codex totals are cumulative reported usage, including cached input. Claude totals use the latest saved cost-state counters, which can lag an active turn. These are usage figures, not billing estimates.
+
+Gemini CLI, OpenCode, Aider, Cursor Agent and Copilot have process-level detection by executable name. Agent wrappers and alternate configurations can prevent detection. Unrelated desktop apps, IDEs, remote machines and closed logs are outside the scope.
+
+The sampler reads command and file events from Codex and Claude Code. It checks live child shells and directly launched Codex commands via procfs. For Codex it checks the thread ID tag to match running commands to sessions, including on a shared server. Unattributed shared commands appear under Processes. A quick command can finish between samples and only appear in history once the log updates. No file watcher is installed. A tool without a matching result stays Requested or Returned.
+
+Command arguments, project paths, process names and identifiers are visible locally. Common credentials are masked and typical heredoc bodies are omitted. Commands are clipped at 4,096 characters. Redaction is best effort. Review before screen sharing, exporting a snapshot, copying text or taking screenshots. The app does not display transcript messages, tool output, file contents from edit payloads, or reasoning. It does not persist a separate activity log.
+
+## Build and test
+
+Requires Linux with procfs, Python 3.10+ at /usr/bin/python3, Qt 6 Quick, Quick Controls 2, Qt SVG, a C++17 compiler, make and pkg-config. Tests use the Qt tools in /usr/lib/qt6/bin on Arch Linux. No pip packages are required.
+
+```sh
+make
+make test
+./agenttop
+make install
+```
+
+Installation copies the app into ~/.local/share/agenttop, adds ~/.local/bin/agenttop and creates ~/.local/share/applications/agenttop.desktop. Reinstall after source changes. The installed copy is independent of the project directory.
+
+Run `python3 monitor.py --once` for a snapshot including commands and paths. CPU totals need a second sample. For a local screenshot, set QT_QPA_PLATFORM=offscreen, QT_QUICK_BACKEND=software and AGENTTOP_CAPTURE to an output PNG path when launching the app. The optional AGENTTOP_DELAY sets the capture delay in milliseconds. Screenshots may contain private project names.

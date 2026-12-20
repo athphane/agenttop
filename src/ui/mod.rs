@@ -645,7 +645,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(monitor::table(s, cx, w))
     };
     let inspector_w = if s.orbit() {
-        (w * 0.33).min(440.0)
+        (w * 0.29).min(420.0)
     } else if slim {
         300.0
     } else {
@@ -838,6 +838,14 @@ pub fn run() {
             ("processes", |s| {
                 demo_scene(s);
                 s.show_view(View::Processes);
+            }),
+            ("live", |s| {
+                s.connected = true;
+                let mut sampler = Sampler::new();
+                sampler.sample();
+                std::thread::sleep(Duration::from_millis(400));
+                s.show(Arc::new(sampler.sample()));
+                s.selection = s.order.first().cloned().unwrap_or_default();
             }),
             ("files", |s| {
                 demo_scene(s);

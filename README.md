@@ -1,6 +1,12 @@
 # Agenttop
 
-A local desktop monitor for Linux coding agents. Launch **Agenttop** from the KDE application menu or run `agenttop`. Close the window to stop its sampler. It runs as your user, with no daemon, browser, account or network listener.
+Agenttop is a Linux desktop monitor for local AI coding agents. See which Codex and Claude Code sessions are busy, inspect their commands and file changes, and track CPU and memory use across projects.
+
+[Build and install](#build-and-test) · [Session monitor](#using-the-window) · [Activity and files](#activity-and-files)
+
+![Orbit shows six sessions around a circular action history, with a running test command in the inspector](docs/screenshots/orbit.png)
+
+*All screenshots show the desktop app running with sample data.*
 
 ## Orbit and the inspector
 
@@ -12,11 +18,23 @@ A local desktop monitor for Linux coding agents. Launch **Agenttop** from the KD
 
 ## Using the window
 
+Launch **Agenttop** from the KDE application menu or run `agenttop`. Close the window to stop its sampler. It runs as your user, with no daemon, browser, account or network listener.
+
+Switch to **Monitor** to see CPU and memory trends alongside the session list. Select a row to inspect its branch, context usage and process group.
+
+![Monitor shows CPU and memory over the last minute, six sessions and the selected session’s token usage](docs/screenshots/monitor.png)
+
 - **Sessions** lists open Codex and Claude Code logs and process-only agents. Select a session to see its model, project, reported branch, context, tokens and recent events. Click a column to sort. **Working** filters active turns.
 - **Activity** combines the last 60 observed events per open session, newest first. Filter by tool name, project or provider. Closing a session removes it from the monitor.
 - **Processes** groups each agent with its children. Select a group to see individual PIDs, CPU and resident memory. The inspector links sessions and their process group.
 - **Ctrl+F** filters the table. **Esc** clears a focused filter. **Up** and **Down** move the selection. **Space** freezes the display while the sampler continues. Resuming jumps to the newest sample.
 - The charts cover all detected agent groups, independent of table filters. Hover to read samples. Switch between the last minute and five minutes. History starts when the window opens.
+
+## Activity and files
+
+Open **Activity** to follow events across projects. Select an event and open **Files** to check which paths that session touched and whether the tool reported success.
+
+![Activity shows a timeline across three projects next to a list of completed file operations](docs/screenshots/activity.png)
 
 ## What the numbers mean
 

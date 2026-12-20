@@ -1,12 +1,12 @@
 # Agenttop
 
-Agenttop is a Linux desktop monitor for local AI coding agents. See which Codex and Claude Code sessions are busy, inspect their commands and file changes, and track CPU and memory use across projects.
+Agenttop is a desktop monitor for local AI coding agents on Linux, Windows and macOS. See which Codex and Claude Code sessions are busy, inspect their commands and file changes, and track CPU and memory use across projects.
 
 [Build and install](#build-and-test) · [Session monitor](#using-the-window) · [Activity and files](#activity-and-files)
 
 ![Orbit shows six sessions around a circular action history, with a running test command in the inspector](docs/screenshots/orbit.png)
 
-*All screenshots show the desktop app running with sample data.*
+*All screenshots show the desktop app running with sample data (`agenttop --snap out.png --scene demo` in a debug build).*
 
 ## Orbit and the inspector
 
@@ -18,7 +18,7 @@ Agenttop is a Linux desktop monitor for local AI coding agents. See which Codex 
 
 ## Using the window
 
-Launch **Agenttop** from the KDE application menu or run `agenttop`. Close the window to stop its sampler. It runs as your user, with no daemon, browser, account or network listener.
+Launch **Agenttop** from your application menu or run `agenttop`. Close the window to stop its sampler. It runs as your user, with no daemon, browser, account or network listener.
 
 Switch to **Monitor** to see CPU and memory trends alongside the session list. Select a row to inspect its branch, context usage and process group.
 
@@ -38,7 +38,7 @@ Open **Activity** to follow events across projects. Select an event and open **F
 
 ## What the numbers mean
 
-The Python sampler checks the current user's Linux process table every second. CPU is the change in user and system CPU time. One fully busy logical CPU is 100%. New processes need two samples for a CPU delta. Very short processes may be missed. RSS sums resident pages across processes, so shared library pages can count more than once. A server with multiple sessions contributes its group to totals once. Per-session CPU and memory cannot be separated inside a shared process.
+A background thread samples the current user's process table every second. CPU is the change in user and system CPU time. One fully busy logical CPU is 100%. New processes need two samples for a CPU delta. Very short processes may be missed. RSS sums resident pages across processes, so shared library pages can count more than once. A server with multiple sessions contributes its group to totals once. Per-session CPU and memory cannot be separated inside a shared process.
 
 **Working** means a recent turn or tool event with no subsequent completion. **Quiet** means five minutes have passed without another event. **Idle** means a turn completed or stopped. **Running** is a live process without a matched transcript. **Unknown** means the log lacks a recognized state. A dash indicates an unavailable value.
 
@@ -46,21 +46,28 @@ Codex sessions are identified by open rollout files. Claude Code can also be mat
 
 Gemini CLI, OpenCode, Aider, Cursor Agent and Copilot have process-level detection by executable name. Agent wrappers and alternate configurations can prevent detection. Unrelated desktop apps, IDEs, remote machines and closed logs are outside the scope.
 
-The sampler reads command and file events from Codex and Claude Code. It checks live child shells and directly launched Codex commands via procfs. For Codex it checks the thread ID tag to match running commands to sessions, including on a shared server. Unattributed shared commands appear under Processes. A quick command can finish between samples and only appear in history once the log updates. No file watcher is installed. A tool without a matching result stays Requested or Returned.
+The sampler reads command and file events from Codex and Claude Code. It checks live child shells and directly launched Codex commands in the process table. For Codex it checks the thread ID tag to match running commands to sessions, including on a shared server. Unattributed shared commands appear under Processes. A quick command can finish between samples and only appear in history once the log updates. No file watcher is installed. A tool without a matching result stays Requested or Returned.
 
 Command arguments, project paths, process names and identifiers are visible locally. Common credentials are masked and typical heredoc bodies are omitted. Commands are clipped at 4,096 characters. Redaction is best effort. Review before screen sharing, exporting a snapshot, copying text or taking screenshots. The app does not display transcript messages, tool output, file contents from edit payloads, or reasoning. It does not persist a separate activity log.
 
+## Platforms
+
+Agenttop is one Rust binary. The window uses [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI. Process data comes from [sysinfo](https://crates.io/crates/sysinfo).
+
+- **Linux** has full support. Codex and Claude Code transcripts are found through the files each agent process holds open in `/proc/<pid>/fd`. Claude sessions also show their terminal (`pts/N`).
+- **macOS** finds open transcripts with `libproc`. This path is compiled in CI but has not been tested on a real Mac.
+- **Windows** cannot list another process's open files without elevated rights. Claude Code is matched through its PID markers in `~/.claude/sessions`. Codex is matched to the newest rollout in `~/.codex/sessions` whose working directory matches and which changed after the process started. Two Codex sessions in the same directory can be swapped. The Codex desktop app server gets rollouts from the last two hours that no CLI claimed.
+
 ## Build and test
 
-Requires Linux with procfs, Python 3.10+ at /usr/bin/python3, Qt 6 Quick, Quick Controls 2, Qt SVG, a C++17 compiler, make and pkg-config. Tests use the Qt tools in /usr/lib/qt6/bin on Arch Linux. No pip packages are required.
+Requires a stable Rust toolchain (install from [rustup.rs](https://rustup.rs)). On Linux, the window also needs `libxkbcommon` and `libwayland-client` at runtime. For example, on Debian or Ubuntu run `apt install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0`. On Arch, run `pacman -S libxkbcommon wayland`. Windows builds need the MSVC build tools.
 
 ```sh
-make
-make test
-./agenttop
-make install
+cargo test
+cargo run --release
+cargo install --path .
 ```
 
-Installation copies the app into ~/.local/share/agenttop, adds ~/.local/bin/agenttop and creates ~/.local/share/applications/agenttop.desktop. Reinstall after source changes. The installed copy is independent of the project directory.
+`cargo install` puts `agenttop` in `~/.cargo/bin`. To add a Linux menu entry, copy `packaging/agenttop.desktop` to `~/.local/share/applications/` and `packaging/agenttop.svg` to `~/.local/share/icons/hicolor/scalable/apps/`.
 
-Run `python3 monitor.py --once` for a snapshot including commands and paths. CPU totals need a second sample. For a local screenshot, set QT_QPA_PLATFORM=offscreen, QT_QUICK_BACKEND=software and AGENTTOP_CAPTURE to an output PNG path when launching the app. The optional AGENTTOP_DELAY sets the capture delay in milliseconds. Screenshots may contain private project names.
+Run `agenttop --once` to print one JSON snapshot, including commands and paths. CPU totals need a second sample. Debug builds can render without a window: `agenttop --snap out.png --scene demo|monitor|activity|processes|files --size 1320x850`. Screenshots of live data may contain private project names.

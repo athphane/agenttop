@@ -1,0 +1,826 @@
+//! The Agenttop window, drawn with Rune.
+
+mod demo;
+mod fmt;
+mod inspector;
+mod monitor;
+mod orbit;
+mod theme;
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+use rune::{AppSpec, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+
+use self::theme::*;
+use crate::sampler::{Frame, Host, Sampler, Session};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Orbit,
+    Sessions,
+    Activity,
+    Processes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Commands,
+    Files,
+    Stats,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    Name,
+    State,
+    Third,
+    Number,
+    Time,
+}
+
+/// One chart sample.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub at: i64,
+    pub cpu: Option<f32>,
+    pub rss: u64,
+}
+
+pub struct State {
+    rx: Option<Receiver<Frame>>,
+    /// The newest sample, shown unless paused.
+    incoming: Option<Arc<Frame>>,
+    pub frame: Arc<Frame>,
+    pub history: Vec<Sample>,
+    pub problem: String,
+    last_frame: f64,
+    pub connected: bool,
+    pub paused: bool,
+    pub demo: bool,
+    pub view: View,
+    pub detail: Detail,
+    pub span: i64,
+    pub working_only: bool,
+    pub selection: String,
+    pub sort: Option<Sort>,
+    pub ascending: bool,
+    pub search: TextEdit,
+    pub action_search: TextEdit,
+    /// The action row whose details are open, and the session it belongs to.
+    pub expanded: String,
+    action_scope: String,
+    host: String,
+    pub copied_until: f64,
+    pub clock: f64,
+    /// Orbit animation time in milliseconds; advances only while an agent works.
+    pub elapsed: f64,
+    pub order: Vec<String>,
+    /// Per session: the newest action time seen, and when its pulse started.
+    pub pulses: Vec<(String, i64, f64)>,
+    /// Chart hover: metric and pointer x as a fraction of the plot width.
+    pub hover: Option<(bool, f32)>,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            rx: None,
+            incoming: None,
+            frame: Arc::new(Frame::default()),
+            history: Vec::new(),
+            problem: String::new(),
+            last_frame: 0.0,
+            connected: false,
+            paused: false,
+            demo: false,
+            view: View::Orbit,
+            detail: Detail::Commands,
+            span: 60,
+            working_only: false,
+            selection: String::new(),
+            sort: None,
+            ascending: false,
+            search: TextEdit::default(),
+            action_search: TextEdit::default(),
+            expanded: String::new(),
+            action_scope: String::new(),
+            host: sysinfo::System::host_name()
+                .ok()
+                .unwrap_or_else(|| "Local".into()),
+            copied_until: 0.0,
+            clock: 0.0,
+            elapsed: 0.0,
+            order: Vec::new(),
+            pulses: Vec::new(),
+            hover: None,
+        }
+    }
+
+    pub fn orbit(&self) -> bool {
+        self.view == View::Orbit
+    }
+
+    /// Show a new frame: chart history keeps five minutes.
+    pub fn show(&mut self, frame: Arc<Frame>) {
+        let at = frame.at;
+        self.history.retain(|s| s.at > at - 300 && s.at < at);
+        self.history.push(Sample {
+            at,
+            cpu: frame.cpu,
+            rss: frame.rss,
+        });
+        let ids: Vec<&str> = frame.sessions.iter().map(|s| s.id.as_str()).collect();
+        self.order.retain(|k| ids.contains(&k.as_str()));
+        for id in ids {
+            if !self.order.iter().any(|k| k == id) {
+                self.order.push(id.to_string());
+            }
+        }
+        for s in &frame.sessions {
+            let newest = s.live.first().or(s.actions.first()).map_or(0, |a| a.at);
+            match self.pulses.iter_mut().find(|p| p.0 == s.id) {
+                Some(p) if p.1 != newest => {
+                    p.1 = newest;
+                    if s.data.status == "Working" && !self.paused {
+                        p.2 = self.elapsed;
+                    }
+                }
+                Some(_) => {}
+                None => self.pulses.push((s.id.clone(), newest, -2000.0)),
+            }
+        }
+        self.pulses
+            .retain(|p| frame.sessions.iter().any(|s| s.id == p.0));
+        self.frame = frame;
+    }
+
+    /// Switch the main view, clearing selection, sorting and filters.
+    pub fn show_view(&mut self, view: View) {
+        self.view = view;
+        self.selection.clear();
+        self.sort = None;
+        self.working_only = false;
+        self.search = TextEdit::default();
+    }
+
+    /// Orbit or Monitor, keeping the selected session.
+    pub fn mode(&mut self, orbit: bool) {
+        let prev = self
+            .selected()
+            .and_then(|r| r.session().map(|s| s.id.clone()));
+        self.show_view(View::Sessions);
+        if orbit {
+            self.view = View::Orbit;
+        }
+        if let Some(prev) = prev {
+            self.select(prev);
+        }
+        self.detail = if orbit {
+            Detail::Commands
+        } else {
+            Detail::Stats
+        };
+    }
+
+    pub fn query(&self) -> String {
+        self.search.text.trim().to_lowercase()
+    }
+
+    /// Rows of the current table view, filtered and sorted.
+    pub fn rows(&self) -> Vec<Row<'_>> {
+        let f = &self.frame;
+        let mut rows: Vec<Row<'_>> = match self.view {
+            View::Processes => f.hosts.iter().map(Row::Host).collect(),
+            View::Activity => {
+                let mut r: Vec<Row<'_>> = f
+                    .sessions
+                    .iter()
+                    .flat_map(|s| (0..s.events.len()).map(move |i| Row::Event(s, i)))
+                    .collect();
+                r.sort_by(|a, b| {
+                    let (Row::Event(sa, ia), Row::Event(sb, ib)) = (a, b) else {
+                        return std::cmp::Ordering::Equal;
+                    };
+                    let (ea, eb) = (&sa.events[*ia], &sb.events[*ib]);
+                    eb.at.cmp(&ea.at).then(eb.seq.cmp(&ea.seq))
+                });
+                r
+            }
+            View::Sessions | View::Orbit => f.sessions.iter().map(Row::Session).collect(),
+        };
+        let q = self.query();
+        rows.retain(|r| {
+            if self.view != View::Processes && self.working_only && r.status() != "Working" {
+                return false;
+            }
+            q.is_empty() || r.haystack().to_lowercase().contains(&q)
+        });
+        if let Some(sort) = self.sort {
+            rows.sort_by(|a, b| {
+                let o = a.sort_key(sort).cmp(&b.sort_key(sort));
+                if self.ascending { o } else { o.reverse() }
+            });
+        }
+        rows
+    }
+
+    pub fn selected(&self) -> Option<Row<'_>> {
+        let rows = self.rows();
+        rows.iter()
+            .find(|r| r.key() == self.selection)
+            .or(rows.first())
+            .cloned()
+    }
+
+    pub fn selected_session(&self) -> Option<&Session> {
+        match self.view {
+            View::Orbit => self
+                .frame
+                .sessions
+                .iter()
+                .find(|s| s.id == self.selection)
+                .or_else(|| {
+                    self.order
+                        .first()
+                        .and_then(|id| self.frame.sessions.iter().find(|s| &s.id == id))
+                }),
+            _ => self.selected().and_then(|r| r.session()),
+        }
+    }
+
+    pub fn host_of(&self, pid: u32) -> Option<&Host> {
+        self.frame.hosts.iter().find(|h| h.pid == pid)
+    }
+
+    /// Changes the selected row. The inspector's command search and expanded row belong to one
+    /// session or process, so they reset when the selection moves to another.
+    pub fn select(&mut self, key: String) {
+        self.selection = key;
+        let next = self
+            .selected()
+            .and_then(|r| r.session().map(|s| s.id.clone()))
+            .unwrap_or_else(|| self.selection.clone());
+        if next != self.action_scope {
+            self.action_scope = next;
+            self.action_search = TextEdit::default();
+            self.expanded.clear();
+        }
+    }
+
+    pub fn choose(&mut self, key: String) {
+        self.select(key);
+        if self.view == View::Activity {
+            let action = self.selected().and_then(|r| match r {
+                Row::Event(s, i) => s
+                    .actions
+                    .iter()
+                    .find(|a| a.seq == s.events[i].seq as i64)
+                    .map(|a| !a.command.is_empty()),
+                _ => None,
+            });
+            if let Some(command) = action {
+                self.detail = if command {
+                    Detail::Commands
+                } else {
+                    Detail::Files
+                };
+            }
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        if self.orbit() {
+            let ids: Vec<String> = self.order.clone();
+            let current = self
+                .selected_session()
+                .map(|s| s.id.clone())
+                .unwrap_or_default();
+            let at = ids.iter().position(|k| *k == current).unwrap_or(0) as i32;
+            if let Some(id) = ids.get((at + delta).clamp(0, ids.len() as i32 - 1).max(0) as usize) {
+                self.select(id.clone());
+            }
+            return;
+        }
+        let keys: Vec<String> = self.rows().iter().map(Row::key).collect();
+        if keys.is_empty() {
+            return;
+        }
+        let current = self.selected().map(|r| r.key()).unwrap_or_default();
+        let at = keys.iter().position(|k| *k == current).unwrap_or(0) as i32;
+        let next = (at + delta).clamp(0, keys.len() as i32 - 1) as usize;
+        self.choose(keys[next].clone());
+    }
+}
+
+/// A table row: a session, an activity event, or a process group.
+#[derive(Clone, Copy)]
+pub enum Row<'a> {
+    Session(&'a Session),
+    Event(&'a Session, usize),
+    Host(&'a Host),
+}
+
+impl<'a> Row<'a> {
+    pub fn session(&self) -> Option<&'a Session> {
+        match self {
+            Row::Session(s) | Row::Event(s, _) => Some(s),
+            Row::Host(_) => None,
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match self {
+            Row::Session(s) => s.id.clone(),
+            Row::Event(s, i) => format!("{}-{}", s.id, s.events[*i].seq),
+            Row::Host(h) => h.pid.to_string(),
+        }
+    }
+
+    pub fn status(&self) -> &'a str {
+        match self {
+            Row::Session(s) | Row::Event(s, _) => &s.data.status,
+            Row::Host(_) => "",
+        }
+    }
+
+    fn haystack(&self) -> String {
+        match self {
+            Row::Host(h) => format!("{} {} {} {}", h.agent, h.origin, h.cwd, h.pid),
+            Row::Session(s) | Row::Event(s, _) => {
+                let label = if let Row::Event(_, i) = self {
+                    s.events[*i].text.as_str()
+                } else {
+                    ""
+                };
+                let d = &s.data;
+                format!(
+                    "{} {} {} {} {} {} {} {} {} {}",
+                    s.agent,
+                    d.origin,
+                    d.cwd,
+                    s.pid,
+                    d.model,
+                    s.project,
+                    d.sid,
+                    d.status,
+                    d.branch,
+                    label
+                )
+            }
+        }
+    }
+
+    fn sort_key(&self, sort: Sort) -> SortKey {
+        use SortKey::*;
+        match (self, sort) {
+            (Row::Host(h), Sort::Name) => Text(h.agent.clone()),
+            (Row::Host(h), Sort::State) => Text(h.origin.clone()),
+            (Row::Host(h), Sort::Third) => Text(h.cwd.clone()),
+            (Row::Host(h), Sort::Number) => Num((h.cpu * 10.0) as i64),
+            (Row::Host(h), Sort::Time) => Num(h.rss as i64),
+            (Row::Session(s) | Row::Event(s, _), Sort::Name) => Text(s.project.clone()),
+            (Row::Event(s, i), Sort::State) => Text(s.events[*i].text.clone()),
+            (Row::Session(s), Sort::State) => Text(s.data.status.clone()),
+            (Row::Session(s) | Row::Event(s, _), Sort::Third) => Text(s.data.model.clone()),
+            (Row::Session(s) | Row::Event(s, _), Sort::Number) => Num(s.data.tokens.unwrap_or(-1)),
+            (Row::Event(s, i), Sort::Time) => Num(s.events[*i].at),
+            (Row::Session(s), Sort::Time) => Num(s.data.last),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Num(i64),
+    Text(String),
+}
+
+fn setup(s: &mut State, waker: rune::Waker) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.rx = Some(rx);
+    std::thread::Builder::new()
+        .name("sampler".into())
+        .spawn(move || {
+            let mut sampler = Sampler::new();
+            loop {
+                let tick = std::time::Instant::now();
+                if tx.send(sampler.sample()).is_err() {
+                    break;
+                }
+                waker();
+                std::thread::sleep(
+                    Duration::from_secs(1)
+                        .saturating_sub(tick.elapsed())
+                        .max(Duration::from_millis(50)),
+                );
+            }
+        })
+        .ok();
+}
+
+fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    s.clock = clock;
+    if let Some(rx) = &s.rx {
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => {
+                    if !s.demo {
+                        s.incoming = Some(Arc::new(frame));
+                        s.connected = true;
+                        s.last_frame = clock;
+                        if !s.problem.is_empty() {
+                            s.problem.clear();
+                        }
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    s.problem = "Sampler offline".into();
+                    s.rx = None;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if changed
+        && !s.paused
+        && let Some(frame) = s.incoming.clone()
+    {
+        s.show(frame);
+    }
+    if s.connected && !s.demo && clock - s.last_frame > 5.0 && s.problem.is_empty() {
+        s.problem = "Waiting for fresh data".into();
+        changed = true;
+    }
+    if s.copied_until > 0.0 && clock >= s.copied_until {
+        s.copied_until = 0.0;
+        changed = true;
+    }
+    // Animate the orbit at a bounded rate while a shown agent works.
+    let moving =
+        s.orbit() && !s.paused && s.frame.sessions.iter().any(|x| x.data.status == "Working");
+    // poll can run every display frame, so step only when 100 ms of clock have passed.
+    if moving {
+        let now = (clock * 1000.0) as _;
+        if now - s.elapsed >= 100.0 || now < s.elapsed {
+            s.elapsed = now;
+            changed = true;
+            tx.instant();
+        }
+        tx.wake_after(Duration::from_millis(100));
+    }
+    tx.wake_after(Duration::from_millis(1000));
+    changed
+}
+
+fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
+    if k.is_command('f') {
+        if s.orbit() {
+            s.mode(false);
+        }
+        tx.focus("filter", true);
+        return true;
+    }
+    if tx.text_focused() {
+        return false;
+    }
+    match &k.key {
+        Key::Up => s.move_selection(-1),
+        Key::Down => s.move_selection(1),
+        Key::Text(t) if t == " " => s.toggle_pause(),
+        _ => return false,
+    }
+    true
+}
+
+impl State {
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if !self.paused
+            && let Some(frame) = self.incoming.clone()
+        {
+            self.show(frame);
+        }
+    }
+}
+
+// ---- Shared pieces ----------------------------------------------------------------------
+
+pub fn label(s: impl Into<String>, size: f32, color: rune::Color) -> El {
+    text(s.into()).font(sans(size, 400.0)).color(color)
+}
+
+pub fn dim(s: impl Into<String>) -> El {
+    label(s, 13.0, muted())
+}
+
+pub fn mono(s: impl Into<String>, size: f32, color: rune::Color) -> El {
+    text(s.into()).font(mono_font(size)).color(color)
+}
+
+pub fn dot(color: rune::Color, d: f32) -> El {
+    el().size(d, d).radius(d / 2.0).fill(color)
+}
+
+pub fn hrule() -> El {
+    el().h(1.0).w_full().fill(rule())
+}
+
+pub fn vrule() -> El {
+    el().w(1.0).h_full().fill(rule())
+}
+
+pub fn panel() -> El {
+    col()
+        .fill(panel_bg())
+        .border(1.0, rule())
+        .radius(8.0)
+        .clip_rounded(8.0)
+}
+
+/// A text button with an optional outline.
+pub fn button(key: &str, caption: impl Into<String>, marked: bool, outlined: bool) -> El {
+    let caption = caption.into();
+    row()
+        .key(key.to_string())
+        .role("button")
+        .label(caption.clone())
+        .h(32.0)
+        .px(11.0)
+        .items_center()
+        .justify_center()
+        .radius(5.0)
+        .border(
+            1.0,
+            if outlined {
+                border_soft()
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .hover_fill(hover_bg())
+        .press_fill(press_bg())
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .child(text(caption).font(sans(13.0, 500.0)).color(if marked {
+            accent()
+        } else {
+            button_ink()
+        }))
+}
+
+/// A flat tab with an accent underline when marked.
+pub fn tab(key: &str, caption: impl Into<String>, marked: bool, height: f32) -> El {
+    let caption = caption.into();
+    col()
+        .key(key.to_string())
+        .role("tab")
+        .label(caption.clone())
+        .a11y_selected(marked)
+        .h(height)
+        .px(11.0)
+        .items_center()
+        .radius(5.0)
+        .hover_fill(hover_bg())
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .child(el().grow(1.0))
+        .child(text(caption).font(sans(13.0, 500.0)).color(if marked {
+            accent()
+        } else {
+            button_ink()
+        }))
+        .child(el().grow(1.0))
+        .child(el().h(2.0).w_full().fill(if marked {
+            accent()
+        } else {
+            rune::Color::TRANSPARENT
+        }))
+}
+
+// ---- Window -----------------------------------------------------------------------------
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let (w, h) = cx.window_size();
+    let slim = w < 1120.0;
+    let compact = h < 730.0;
+    let gutter = if slim { 14.0 } else { 22.0 };
+    let mut body = col()
+        .w_full()
+        .h_full()
+        .fill(window_bg())
+        .padding(gutter)
+        .gap(if compact { 10.0 } else { 16.0 });
+    body = body.child(header(s, slim));
+    if !s.orbit() {
+        body = body.child(monitor::summary(s, slim, compact));
+    }
+    let main = if s.orbit() {
+        panel()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(orbit::view(s, cx))
+    } else {
+        panel()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(monitor::table(s, cx, w))
+    };
+    let inspector_w = if s.orbit() {
+        (w * 0.358).min(470.0)
+    } else if slim {
+        300.0
+    } else {
+        (w * 0.31).min(422.0)
+    };
+    body = body.child(
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(if slim { 12.0 } else { 16.0 })
+            .child(main)
+            .child(panel().w(inspector_w).h_full().child(inspector::view(s))),
+    );
+    body.child(footer(s, slim))
+}
+
+fn header(s: &State, slim: bool) -> El {
+    let host = s.host.as_str();
+    let (status, color) = if !s.problem.is_empty() {
+        (s.problem.clone(), danger())
+    } else if s.paused {
+        ("Paused".into(), amber())
+    } else if s.connected || s.demo {
+        ("Live · 1s".into(), accent())
+    } else {
+        ("Connecting…".into(), accent())
+    };
+    let _ = slim;
+    row()
+        .w_full()
+        .items_center()
+        .gap(11.0)
+        .child(logo())
+        .child(text("Agenttop").font(sans(21.0, 700.0)).color(ink()))
+        .child(label("/", 18.0, muted()))
+        .child(mono(host, 13.0, muted()).max_w(165.0).truncate())
+        .child(el().grow(1.0))
+        .child(tab("orbit", "Orbit", s.orbit(), 36.0).on_press(|s: &mut State| s.mode(true)))
+        .child(tab("monitor", "Monitor", !s.orbit(), 36.0).on_press(|s: &mut State| s.mode(false)))
+        .child(el().w(1.0).h(22.0).fill(rule()))
+        .child(dot(color, 7.0))
+        .child(label(
+            status,
+            13.0,
+            if s.problem.is_empty() {
+                ink()
+            } else {
+                danger()
+            },
+        ))
+        .child(
+            button(
+                "pause",
+                if s.paused {
+                    "▶  Resume"
+                } else {
+                    "Ⅱ  Pause"
+                },
+                false,
+                true,
+            )
+            .label(if s.paused {
+                "Resume sampling"
+            } else {
+                "Pause display"
+            })
+            .on_press(|s: &mut State| s.toggle_pause()),
+        )
+}
+
+/// The app mark: a ring of three nodes around a hub.
+fn logo() -> El {
+    rune::canvas_with(|[w, h], _| {
+        let (cx, cy, r) = (w / 2.0, h / 2.0, w.min(h) / 2.0);
+        let mut shape =
+            rune::Shape::new().fill(theme::circle(cx, cy, r, 40), rune::Color::srgb(0x1b2a27));
+        shape = shape.stroke(theme::ring(cx, cy, r * 0.62, 48), 1.6, accent());
+        for i in 0..3 {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 3.0;
+            let (px, py) = (cx + r * 0.62 * a.cos(), cy + r * 0.62 * a.sin());
+            shape = shape.line(
+                [cx, cy],
+                [px, py],
+                1.2,
+                rune::LineCap::Round,
+                rune::Color::srgb(0x458f80),
+            );
+            shape = shape.fill(
+                theme::circle(px, py, r * 0.17, 16),
+                if i == 0 { amber() } else { accent() },
+            );
+        }
+        shape.fill(theme::circle(cx, cy, r * 0.16, 16), ink())
+    })
+    .size(34.0, 34.0)
+    .a11y_hidden()
+}
+
+fn footer(s: &State, slim: bool) -> El {
+    let f = &s.frame;
+    let procs: usize = f.hosts.iter().map(|h| h.members.len()).sum();
+    let cpu = f.cpu.map_or("—".to_string(), |c| format!("{c:.1}% CPU"));
+    let caption = |t: String| label(t, 12.0, muted());
+    if s.orbit() {
+        return row()
+            .w_full()
+            .items_center()
+            .child(caption(format!(
+                "Local only   /   {procs} processes   /   {cpu}   /   {}",
+                fmt::mem(f.rss)
+            )))
+            .child(el().grow(1.0))
+            .child(caption(
+                if slim {
+                    "Up to 48 logged actions per session"
+                } else {
+                    "Center shows up to 48 actions for the selected session"
+                }
+                .into(),
+            ));
+    }
+    row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(caption(
+            if slim {
+                "Local  ·  100% CPU = 1 core"
+            } else {
+                "Local only    /    100% CPU = 1 core    /    Shared processes counted once"
+            }
+            .into(),
+        ))
+        .child(el().grow(1.0))
+        .child(caption("Chart range".into()))
+        .child(tab("range-1", "1 min", s.span == 60, 25.0).on_press(|s: &mut State| s.span = 60))
+        .child(tab("range-5", "5 min", s.span == 300, 25.0).on_press(|s: &mut State| s.span = 300))
+}
+
+fn demo_scene(s: &mut State) {
+    s.demo = true;
+    s.host = "workstation".into();
+    s.connected = true;
+    for frame in demo::frames() {
+        s.show(Arc::new(frame));
+    }
+    s.selection = s
+        .frame
+        .sessions
+        .get(1)
+        .map(|x| x.id.clone())
+        .unwrap_or_default();
+}
+
+pub fn run() {
+    rune::run(AppSpec::<State> {
+        min_size: Some((860.0, 580.0)),
+        scenes: &[
+            ("demo", demo_scene),
+            ("monitor", |s| {
+                demo_scene(s);
+                s.mode(false);
+            }),
+            ("activity", |s| {
+                demo_scene(s);
+                s.show_view(View::Activity);
+                s.detail = Detail::Files;
+            }),
+            ("processes", |s| {
+                demo_scene(s);
+                s.show_view(View::Processes);
+            }),
+            ("files", |s| {
+                demo_scene(s);
+                s.detail = Detail::Files;
+            }),
+        ],
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new(
+            "Agenttop — AI Agent Monitor",
+            (1320.0, 850.0),
+            State::new,
+            view,
+        )
+    });
+}

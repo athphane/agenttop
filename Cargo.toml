@@ -1,0 +1,30 @@
+[package]
+name = "agenttop"
+version = "0.2.0"
+edition = "2024"
+description = "Desktop monitor for local AI coding agents"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Rune is pre-release: pin a `dev` revision, never a branch.
+rune = { git = "https://github.com/anomalyco/rune", rev = "4f33e130969da5964806b6fe8931f67e838410f3" }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+fancy-regex = "0.21"
+percent-encoding = "2.3"
+regex = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+shlex = "2"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "user"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

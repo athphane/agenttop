@@ -428,6 +428,16 @@ pub fn branches(s: &State, x: &Session, g: Ground, grown: f32) -> Vec<El> {
     let tools = s.host_of(x.pid).map(processes).unwrap_or_default();
     let (mut all, step) = place(subagents(x), tools, &g);
     settle(s, x, &mut all);
+    if all.is_empty() {
+        s.flowing.set(false);
+        return vec![
+            text("NOTHING SPAWNED YET")
+                .font(micro(9.0))
+                .color(muted())
+                .absolute(g.x + 16.0, g.y - 6.0)
+                .opacity(grown),
+        ];
+    }
     // Growth runs outward by generation, and down the crown within one.
     let count = all.len() as f32;
     let growth: Vec<f32> = all

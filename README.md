@@ -4,13 +4,19 @@ Agenttop is a desktop monitor for local AI coding agents on Linux, Windows and m
 
 [Build and install](#build-and-test) · [Session monitor](#using-the-window) · [Activity and files](#activity-and-files)
 
-![Archive showing six sessions and the selected session’s action ring](docs/screenshots/orbit.png)
+![Archive showing six sessions, with subagents and processes branching out of the selected one](docs/screenshots/orbit.png)
 
 *All screenshots show the desktop app running with sample data (`agenttop --snap out.png --scene demo` in a debug build).*
 
 ## Archive and the inspector
 
-**Archive** opens first. Select an agent on the outer ring. Use the arrows to move through all sessions, including those beyond the current group of eight or twelve. The inner ring shows up to 48 actions clockwise from twelve, newest first. Click an action to open the corresponding command or file. **Details** toggles the inspector and **Esc** closes it when a text field is not focused.
+**Archive** opens first. Select an agent on the outer ring. Use the arrows to move through all sessions, including those beyond the current group of eight or twelve. The inner ring shows up to 48 actions clockwise from twelve, newest first. Click an action to open the corresponding command or file.
+
+The dial turns so that the selected agent faces right, and everything it has spawned branches out of its node: subagents first, then tools and their subprocesses. A larger dot uses more memory. Bright branches use at least 1% of a core, and light moves outward along them. Repeats of one tool share a branch (×2), and helpers are named after the tool they run rather than `node` or `cmd`. Click a branch to open the full tree, or a linked subagent to select it. The other agents show the same structure as small unlabelled branches. Branches need space, so they hide while the inspector is open.
+
+An agent that stops working keeps a bright ring, marked **Finished** or **Failed**, until you open it. The badge beside the agent count opens the next one, failures first.
+
+**Details** toggles the inspector and **Esc** closes it when a text field is not focused.
 
 - The two numbers beside each project show CPU as a percentage of one core and RAM in MiB (M) or GiB (G). An asterisk means several sessions share the same process group. The pale arc shows context usage and turns red above 85%. Hover over the agent for details.
 - **Tree** opens the selected agent’s subagents and process hierarchy. Click the selected dial node again to toggle it. Use + or − to fold a process branch and hover for its PID. Follow linked Codex children and their parent from Archive. Shared processes show group usage.
@@ -77,4 +83,4 @@ cargo install --path .
 
 `cargo install` puts `agenttop` in `~/.cargo/bin`. To add a Linux menu entry, copy `packaging/agenttop.desktop` to `~/.local/share/applications/` and `packaging/agenttop.svg` to `~/.local/share/icons/hicolor/scalable/apps/`.
 
-Run `agenttop --once` to print one JSON snapshot, including commands and paths. CPU totals need a second sample. Debug builds can render without a window: `agenttop --snap out.png --scene demo|tree|tasks|monitor|activity|processes|files --size 1320x850`. Screenshots of live data may contain private project names.
+Run `agenttop --once` to print one JSON snapshot, including commands and paths. CPU totals need a second sample. Debug builds can render without a window: `agenttop --snap out.png --scene demo|alerts|tree|tasks|monitor|activity|processes|files --size 1320x850`. Screenshots of live data may contain private project names.

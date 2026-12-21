@@ -644,8 +644,14 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
             .child(el().grow(1.0))
             .child(text(status).font(sans(12.0, 500.0)).color(status_color)),
     );
+    // Offer details only when the row holds something back.
+    let more = inferred
+        || f.is_some() && !a.command.is_empty()
+        || value.lines().count() > 3
+        || value.chars().count() > 90
+        || place.chars().count() > 34;
     let value_el = mono(value, 13.0, value_color).w_full().wrap_anywhere();
-    body = body.child(if open {
+    body = body.child(if open || !more {
         value_el.selectable(true)
     } else {
         value_el.max_lines(3)
@@ -684,7 +690,8 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
                         } else {
                             toggle_key.clone()
                         };
-                    }),
+                    })
+                    .hidden(!more),
             ),
     );
     if open && inferred {
@@ -701,7 +708,7 @@ fn action_row(s: &State, a: &Action, f: Option<&FileInfo>, selected: bool) -> El
     col()
         .key(format!("action-{key}"))
         .w_full()
-        .fill(if selected {
+        .fill(if selected || open {
             Color::srgb(0x3a2a12)
         } else {
             Color::TRANSPARENT

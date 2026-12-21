@@ -8,6 +8,7 @@ use crate::sampler::Session;
 use crate::sampler::log::Action;
 
 use super::State;
+use super::spawned::Twig;
 use super::theme::*;
 
 const SLOTS: usize = 48;
@@ -49,18 +50,73 @@ struct Field {
     h: f32,
     /// Agents on the dial.
     n: usize,
+    /// Dial centre and radius.
+    x: f32,
+    r: f32,
+    /// How far each agent's own small branches reach.
+    twig: f32,
+    /// The index facing right, which moves between agents while the dial turns.
+    focus: f32,
+    /// The clear angle on each side of the focused agent.
+    spread: f32,
+    /// Width right of the focused agent for its branches; 0 when they do not fit.
+    zone: f32,
 }
 
 impl Field {
+    fn new(w: f32, h: f32, n: usize, focus: f32, branches: bool) -> Field {
+        let twig = if h < 520.0 { 0.0 } else { 30.0 };
+        let even = TAU / n.max(1) as f32;
+        let mut f = Field {
+            w,
+            h,
+            n,
+            x: w * 0.5,
+            r: (h * 0.5 - 82.0 - twig).max(80.0),
+            twig,
+            focus,
+            spread: even,
+            zone: 0.0,
+        };
+        let left = f.reach() + 6.0 + f.label_w() + 8.0;
+        let zone = w - left - f.r - 16.0;
+        if branches && n > 0 && zone >= 300.0 {
+            f.zone = zone.min(860.0);
+            f.x = left + (zone - f.zone) * 0.5;
+            f.spread = even.max(1.1);
+        } else {
+            let margin = if f.compact() { 134.0 } else { 156.0 };
+            f.r = f.r.min(w * 0.5 - margin - twig).max(80.0);
+        }
+        f
+    }
+    fn label_w(&self) -> f32 {
+        if self.compact() { 96.0 } else { 108.0 }
+    }
+    /// Where labels start, measured from the dial centre.
+    fn reach(&self) -> f32 {
+        self.r + self.agent_r() + 19.0 + self.twig
+    }
+    /// An agent's bearing. The focused one faces right; the others share what is left.
+    fn angle(&self, j: usize) -> f32 {
+        let n = self.n.max(1) as f32;
+        let d = (j as f32 - self.focus).rem_euclid(n);
+        if d < 1.0 {
+            self.spread * d
+        } else if d > n - 1.0 {
+            TAU - self.spread * (n - d)
+        } else {
+            self.spread + (d - 1.0) * (TAU - 2.0 * self.spread) / (n - 2.0).max(1.0)
+        }
+    }
     fn compact(&self) -> bool {
         self.w < 790.0
     }
     fn ring_r(&self) -> f32 {
-        let margin = if self.compact() { 134.0 } else { 156.0 };
-        (self.h * 0.5 - 73.0).min(self.w * 0.5 - margin).max(80.0)
+        self.r
     }
     fn ring_c(&self) -> [f32; 2] {
-        [self.w * 0.5, self.h * 0.5]
+        [self.x, self.h * 0.5]
     }
     fn agent_r(&self) -> f32 {
         let gap = TAU * self.ring_r() / self.n.max(1) as f32;
@@ -69,7 +125,7 @@ impl Field {
     fn agent(&self, j: usize) -> [f32; 2] {
         let [x, y] = self.ring_c();
         let rr = self.ring_r();
-        let a = -FRAC_PI_2 + TAU * j as f32 / self.n.max(1) as f32;
+        let a = self.angle(j);
         [x + rr * a.cos(), y + rr * a.sin()]
     }
     /// Action node radius on the inner ring.
@@ -87,7 +143,7 @@ impl Field {
     }
 }
 
-fn bloom(x: f32, y: f32, r: f32, tint: Color) -> El {
+pub fn bloom(x: f32, y: f32, r: f32, tint: Color) -> El {
     let alpha = |k: f32| Color {
         a: tint.a * k,
         ..tint
@@ -201,6 +257,43 @@ fn usage(s: &State, x: &Session) -> (String, String) {
     (resources, usage)
 }
 
+/// How many agents ended unseen. Pressing it opens the next one, failures first.
+fn alerts(s: &State) -> El {
+    let failed = s.alerts.values().filter(|f| **f).count();
+    let finished = s.alerts.len() - failed;
+    let next = s
+        .order
+        .iter()
+        .filter(|id| s.alerts.contains_key(*id))
+        .max_by_key(|id| s.alerts[*id])
+        .cloned();
+    let caption = match (failed, finished) {
+        (0, n) => format!("{n} FINISHED"),
+        (n, 0) => format!("{n} FAILED"),
+        (a, b) => format!("{a} FAILED  /  {b} FINISHED"),
+    };
+    let tint = if failed > 0 { danger() } else { glow() };
+    row()
+        .key("alerts")
+        .hidden(next.is_none())
+        .role("button")
+        .label(format!("{caption}. Open next"))
+        .help("Open next")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(9.0)
+        .py(4.0)
+        .radius(10.0)
+        .border(1.0, Color { a: 0.6, ..tint })
+        .hover_fill(hover_bg())
+        .child(micro_text(caption, 9.0, tint))
+        .on_press(move |s: &mut State| {
+            if let Some(id) = &next {
+                s.select(id.clone());
+            }
+        })
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sessions = &s.frame.sessions;
     let now = s.frame.at;
@@ -221,11 +314,41 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let start = sel / capacity * capacity;
     let visible = &ordered[start..total_agents.min(start + capacity)];
     let n = visible.len();
-    let f = Field { w: fw, h: fh, n };
+    let (turn, grown) = if cx.is_reduced_motion() {
+        (1.0, 1.0)
+    } else {
+        s.turned()
+    };
+    let goal = (sel - start.min(sel)) as f32;
+    let focus = if s.turn_from.0 == start && n > 0 {
+        // Turn the short way round.
+        let n = n as f32;
+        let d = (goal - s.turn_from.1 + n * 0.5).rem_euclid(n) - n * 0.5;
+        (goal - d * (1.0 - turn)).rem_euclid(n)
+    } else {
+        goal
+    };
+    s.dial.set((start, focus));
+    let f = Field::new(fw, fh, n, focus, !s.inspect);
+    let open = f.zone > 0.0;
+    let twigs: Vec<Vec<Twig>> = visible
+        .iter()
+        .map(|x| {
+            if f.twig == 0.0 || (open && x.id == current_id) {
+                vec![]
+            } else {
+                super::spawned::twigs(s, x)
+            }
+        })
+        .collect();
     let recent: Vec<&Action> = current
         .map(|c| c.live.iter().chain(&c.actions).take(SLOTS).collect())
         .unwrap_or_default();
 
+    let flags: Vec<Option<bool>> = visible
+        .iter()
+        .map(|x| s.alerts.get(&x.id).copied())
+        .collect();
     let agents: Vec<_> = visible
         .iter()
         .map(|x| (x.data.status == "Working", x.id == current_id))
@@ -251,8 +374,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let agents_glow = agents.clone();
 
     // Dial: guides, spokes from the core to each agent, agent discs and action nodes.
-    let dial = canvas_with(move |[w, h], _| {
-        let f = Field { w, h, n };
+    let dial = canvas_with(move |_, _| {
         let mut s = Shape::new();
         if n == 0 {
             return s;
@@ -268,7 +390,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let ar = f.agent_r();
         for (j, (lit, selected)) in agents.iter().enumerate() {
             let [x, y] = f.agent(j);
-            let a = -FRAC_PI_2 + TAU * j as f32 / n as f32;
+            let a = f.angle(j);
             let inner = [rx + rr * 0.815 * a.cos(), ry + rr * 0.815 * a.sin()];
             s = s.fill(
                 circle(rx + rr * 0.86 * a.cos(), ry + rr * 0.86 * a.sin(), 1.25, 10),
@@ -291,6 +413,35 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if *selected {
                 s = s.stroke(ring(x, y, ar + 3.0, 32), 1.2, glow());
                 s = s.stroke(ring(x, y, ar + 12.0, 36), 1.0, Color::srgba(0xf5b83d60));
+            }
+            if let Some(failed) = flags[j] {
+                let tint = if failed { danger() } else { glow() };
+                s = s.fill(circle(x, y, ar + 6.0, 36), Color { a: 0.22, ..tint });
+                s = s.stroke(ring(x, y, ar + 6.0, 40), 2.4, tint);
+            }
+            // Each agent's own processes and subagents, as unlabelled branches.
+            let spawned = twigs[j].len() as f32;
+            for (i, t) in twigs[j].iter().enumerate() {
+                let b = a + (i as f32 - (spawned - 1.0) * 0.5) * (1.7 / spawned.max(5.0));
+                let at = |r: f32, b: f32| [x + r * b.cos(), y + r * b.sin()];
+                let tint = if t.busy { glow() } else { tan() };
+                let from = ar + 9.0;
+                let tip = from + (f.twig - 9.0) * t.reach;
+                let wire = Color { a: 0.5, ..tint };
+                s = s.line(at(from, b), at(tip, b), 0.8, rune::LineCap::Round, wire);
+                let kids = t.kids.min(3);
+                for k in 0..kids {
+                    let c = b + (k as f32 - (kids - 1) as f32 * 0.5) * 0.16;
+                    let end = at(tip + 8.0, c);
+                    s = s.line(at(tip, b), end, 0.7, rune::LineCap::Round, wire);
+                    s = s.fill(circle(end[0], end[1], 1.1, 8), tint);
+                }
+                let [tx, ty] = at(tip, b);
+                s = if t.agent {
+                    s.stroke(ring(tx, ty, 2.8, 14), 1.2, tint)
+                } else {
+                    s.fill(circle(tx, ty, t.size, 12), tint)
+                };
             }
             let (done, total, children, context) = progress[j];
             if let Some(frac) = context {
@@ -466,7 +617,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let [px, py] = f.agent(j);
         let selected = x.id == current_id;
         let lit = selected || x.data.status == "Working";
-        let a = -FRAC_PI_2 + TAU * j as f32 / n.max(1) as f32;
+        let a = f.angle(j);
         let project = project_name(x);
         let age = super::fmt::age(now, x.data.last);
         let id = x.id.clone();
@@ -548,8 +699,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }),
         );
         // Label outside the dial, on the node's own bearing.
-        let lw = if f.compact() { 96.0 } else { 108.0 };
-        let reach = rr + ar + 19.0;
+        // With branches open, the dial's centre names the selected agent instead.
+        if open && selected {
+            continue;
+        }
+        let lw = f.label_w();
+        let reach = f.reach();
         let (lx, ly) = (rx + reach * a.cos(), ry + reach * a.sin());
         let (left, align) = if a.cos() > 0.25 {
             (lx + 6.0, rune::Align::Start)
@@ -559,11 +714,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             (lx - lw / 2.0, rune::Align::Center)
         };
         let top = if a.sin() < -0.6 {
-            ly - 23.0
+            ly - 35.0
         } else if a.sin() > 0.6 {
             ly
         } else {
-            ly - 11.0
+            ly - 17.0
         };
         let name_c = if selected {
             glow()
@@ -593,11 +748,44 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .align(align)
                         .truncate()
                         .w_full(),
+                )
+                .child(
+                    text(match s.alerts.get(&x.id) {
+                        Some(true) => "FAILED".to_string(),
+                        Some(false) => "FINISHED".to_string(),
+                        None => super::spawned::summary(s, x),
+                    })
+                    .font(mono_font(if f.compact() { 8.0 } else { 9.0 }))
+                    .color(match s.alerts.get(&x.id) {
+                        Some(true) => danger(),
+                        Some(false) => glow(),
+                        None => subtle(),
+                    })
+                    .align(align)
+                    .truncate()
+                    .w_full(),
                 ),
         );
     }
 
+    s.flowing.set(false);
     if let Some(c) = current {
+        // Everything the selected agent has spawned branches out of its node.
+        if open {
+            let j = visible.iter().position(|x| x.id == c.id).unwrap_or(0);
+            let ground = super::spawned::Ground {
+                root: f.agent(j),
+                angle: f.angle(j),
+                edge: ar + 13.0,
+                x: rx + rr + ar + 13.0,
+                y: ry,
+                width: f.zone - ar - 13.0,
+                height: fh,
+            };
+            for part in super::spawned::branches(s, c, ground, grown) {
+                field = field.child(part);
+            }
+        }
         // The selected agent's actions: hover to read, press to open in the inspector.
         let nr = f.node(count);
         for (i, a) in recent.iter().enumerate() {
@@ -690,6 +878,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     state_color(&c.data.status),
                 ))
                 .child(micro_text(task_label, 8.0, subtle()))
+                .child(
+                    text(usage(s, c).0)
+                        .font(mono_font(9.5))
+                        .color(ink())
+                        .hidden(!open),
+                )
                 .on_press(|s: &mut State| {
                     s.inspect = true;
                     s.detail = super::Detail::Tasks;
@@ -756,6 +950,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             9.0,
             muted(),
         ))
+        .child(alerts(s))
         .child(el().grow(1.0))
         .child(step("page-prev", "‹", neighbour(-1)))
         .child(micro_text(

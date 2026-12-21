@@ -164,7 +164,7 @@ pub(super) fn view(s: &State, x: &Session) -> El {
             };
             let c = if m.cpu >= 1. { glow() } else { tan() };
             let mut item = line(
-                format!("{prefix}{}", m.name),
+                format!("{prefix}{}", m.label()),
                 m.depth.min(6) as usize,
                 masks[i],
                 has_children && !folded,

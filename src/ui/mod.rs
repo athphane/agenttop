@@ -6,6 +6,7 @@ mod fmt;
 mod inspector;
 mod monitor;
 mod orbit;
+mod spawned;
 mod theme;
 mod tree;
 
@@ -84,11 +85,93 @@ pub struct State {
     pulse_until: f64,
     pulse_tick: f64,
     pub order: Vec<String>,
+    /// The dial position last drawn: page start and the index facing the branches.
+    pub dial: std::cell::Cell<(usize, f32)>,
+    /// The dial position a turn starts from.
+    pub turn_from: (usize, f32),
+    turn: Turn,
+    /// Whether the drawn branches have work moving along them, and how far it has moved.
+    pub flowing: std::cell::Cell<bool>,
+    pub flow: rune::Live<f32>,
+    pub flow_rev: rune::LiveRev,
+    flow_tick: f64,
+    /// Branch positions last drawn at rest, and the agent they belong to.
+    pub drawn: std::cell::RefCell<(String, std::collections::HashMap<String, [f32; 2]>)>,
+    /// Paths of branches that have just appeared.
+    pub sprouts: std::collections::HashSet<String>,
+    stir_at: f64,
+    /// Agents that stopped working and have not been opened since; true if they failed.
+    pub alerts: std::collections::HashMap<String, bool>,
     /// Chart hover: metric and pointer x as a fraction of the plot width.
     pub hover: Option<(bool, f32)>,
 }
 
+/// The dial turning to a newly selected agent, whose branches then grow.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    /// Chosen since the last poll, whose clock starts it.
+    Pending,
+    Since(f64),
+    Done,
+}
+
+const TURN_SECONDS: f64 = 0.55;
+const GROW_DELAY: f64 = 0.3;
+const GROW_SECONDS: f64 = 0.95;
+const FLOW_TICK: f64 = 1.0 / 30.0;
+const STIR_SECONDS: f64 = 0.7;
+
 impl State {
+    /// How far the dial has turned and the branches have grown, each from 0 to 1.
+    pub fn turned(&self) -> (f32, f32) {
+        match self.turn {
+            Turn::Pending => (0.0, 0.0),
+            Turn::Done => (1.0, 1.0),
+            Turn::Since(at) => {
+                let t = self.clock - at;
+                let part = |from: f64, over: f64| ((t - from) / over).clamp(0.0, 1.0) as f32;
+                let turn = part(0.0, TURN_SECONDS);
+                (
+                    turn * turn * (3.0 - 2.0 * turn),
+                    part(GROW_DELAY, GROW_SECONDS),
+                )
+            }
+        }
+    }
+
+    /// How far branches have settled since a process last started or ended, from 0 to 1.
+    pub fn stirred(&self) -> f32 {
+        ((self.clock - self.stir_at) / STIR_SECONDS).clamp(0.0, 1.0) as f32
+    }
+
+    /// Notes agents that stopped working, until they work again or are opened.
+    fn watch(&mut self, next: &Frame) {
+        let open = self
+            .selected_session()
+            .map(|x| x.id.clone())
+            .unwrap_or_default();
+        for x in &next.sessions {
+            let was_working = self
+                .frame
+                .sessions
+                .iter()
+                .any(|old| old.id == x.id && old.data.status == "Working");
+            match x.data.status.as_str() {
+                "Working" => {
+                    self.alerts.remove(&x.id);
+                }
+                // Silence is not an end.
+                "Quiet" | "Running" | "Unknown" => {}
+                status if was_working && x.id != open => {
+                    self.alerts.insert(x.id.clone(), status == "Error");
+                }
+                _ => {}
+            }
+        }
+        self.alerts
+            .retain(|id, _| next.sessions.iter().any(|x| &x.id == id));
+    }
+
     fn new() -> State {
         State {
             rx: None,
@@ -119,6 +202,17 @@ impl State {
             inspect: false,
             folded: Default::default(),
             flash: rune::Live::new(0.0),
+            dial: Default::default(),
+            turn_from: (0, 0.0),
+            turn: Turn::Done,
+            flowing: Default::default(),
+            flow: rune::Live::new(0.0),
+            flow_rev: rune::LiveRev::new(),
+            flow_tick: 0.0,
+            drawn: Default::default(),
+            sprouts: Default::default(),
+            stir_at: f64::NEG_INFINITY,
+            alerts: Default::default(),
             pulse_until: 0.0,
             pulse_tick: 0.0,
             order: Vec::new(),
@@ -139,6 +233,16 @@ impl State {
             cpu: frame.cpu,
             rss: frame.rss,
         });
+        self.watch(&frame);
+        let before = self
+            .orbit()
+            .then(|| self.selected_session())
+            .flatten()
+            .map(|x| (x.id.clone(), spawned::paths(self, x)));
+        // The first agents to arrive grow their branches.
+        if self.frame.sessions.is_empty() && !frame.sessions.is_empty() && !self.demo {
+            self.turn = Turn::Pending;
+        }
         let ids: Vec<&str> = frame.sessions.iter().map(|s| s.id.as_str()).collect();
         self.order.retain(|k| ids.contains(&k.as_str()));
         for id in ids {
@@ -168,6 +272,15 @@ impl State {
             });
         }
         self.frame = frame;
+        if let Some((id, before)) = before
+            && let Some(x) = self.selected_session().filter(|x| x.id == id)
+        {
+            let after = spawned::paths(self, x);
+            if after != before {
+                self.sprouts = after.into_iter().filter(|p| !before.contains(p)).collect();
+                self.stir_at = self.clock;
+            }
+        }
     }
 
     /// Switch the main view, clearing selection, sorting and filters.
@@ -274,6 +387,12 @@ impl State {
         if self.orbit() && self.selection != key && !self.paused {
             self.pulse_until = self.clock + PULSE_SECONDS;
         }
+        if self.orbit() && self.selected_session().is_some_and(|x| x.id != key) {
+            self.turn_from = self.dial.get();
+            self.turn = Turn::Pending;
+            self.stir_at = f64::NEG_INFINITY;
+        }
+        self.alerts.remove(&key);
         self.selection = key;
         let next = self
             .selected()
@@ -488,6 +607,29 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.copied_until = 0.0;
         changed = true;
     }
+    let mut wake: f64 = 1.0;
+    match s.turn {
+        Turn::Pending => s.turn = Turn::Since(clock),
+        Turn::Since(at) if clock - at >= GROW_DELAY + GROW_SECONDS => {
+            s.turn = Turn::Done;
+            changed = true;
+        }
+        _ => {}
+    }
+    // One frame past the end leaves the branches at rest.
+    if s.turn != Turn::Done || s.orbit() && clock - s.stir_at < STIR_SECONDS + 0.05 {
+        changed = true;
+        wake = 1.0 / 60.0;
+    }
+    // Light moves along busy branches by repainting one small canvas, not the view.
+    if s.orbit() && !s.paused && s.flowing.get() {
+        if clock - s.flow_tick >= FLOW_TICK {
+            s.flow_tick = clock;
+            s.flow.set((clock * 0.55).fract() as f32);
+            s.flow_rev.bump();
+        }
+        wake = wake.min(s.flow_tick + FLOW_TICK - clock);
+    }
     // Vary only the selected halo while its brief pulse is active.
     if s.orbit() && !s.paused && clock < s.pulse_until && !s.frame.sessions.is_empty() {
         let dt = clock - s.pulse_tick;
@@ -497,15 +639,13 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                 .set(0.7 * (progress * std::f32::consts::PI).sin() * (1.0 - progress));
             s.pulse_tick = clock;
         }
-        tx.wake_after(Duration::from_secs_f64(
-            (s.pulse_tick + 1.0 / 30.0 - clock).max(0.001),
-        ));
+        wake = wake.min(s.pulse_tick + 1.0 / 30.0 - clock);
     } else {
         if !s.paused && s.flash.get() != 0.0 {
             s.flash.set(0.0);
         }
-        tx.wake_after(Duration::from_millis(1000));
     }
+    tx.wake_after(Duration::from_secs_f64(wake.max(0.001)));
     changed
 }
 
@@ -896,6 +1036,17 @@ pub fn run() {
                     .collect();
                 s.show(Arc::new(frame));
             }),
+            ("alerts", |s| {
+                demo_scene(s);
+                let mut frame = (*s.frame).clone();
+                let working: Vec<usize> = (0..frame.sessions.len())
+                    .filter(|i| *i != 1 && frame.sessions[*i].data.status == "Working")
+                    .collect();
+                for (k, i) in working.into_iter().enumerate() {
+                    frame.sessions[i].data.status = if k == 0 { "Error" } else { "Idle" }.into();
+                }
+                s.show(Arc::new(frame));
+            }),
             ("tree", |s| {
                 demo_scene(s);
                 s.inspect = true;
@@ -966,6 +1117,44 @@ mod tests {
         f.sessions[1].data.tasks[2].status = "Done";
         s.show(Arc::new(f));
         assert_eq!(s.pulse_until, 3.0 + PULSE_SECONDS);
+    }
+
+    #[test]
+    fn ended_agents_are_flagged_until_opened() {
+        let mut s = State::new();
+        let mut f = demo::frames().pop().unwrap();
+        let id = |i: usize| f.sessions[i].id.clone();
+        let (open, other) = (id(1), id(0));
+        assert_eq!(f.sessions[0].data.status, "Working");
+        s.show(Arc::new(f.clone()));
+        s.select(open.clone());
+        f.sessions[0].data.status = "Error".into();
+        f.sessions[1].data.status = "Idle".into();
+        s.show(Arc::new(f.clone()));
+        assert_eq!(s.alerts.get(&other), Some(&true));
+        assert!(!s.alerts.contains_key(&open));
+        s.select(other);
+        assert!(s.alerts.is_empty());
+    }
+
+    #[test]
+    fn a_new_process_sprouts_on_the_selected_agent() {
+        let mut s = State::new();
+        let mut f = demo::frames().pop().unwrap();
+        s.show(Arc::new(f.clone()));
+        s.select(f.sessions[1].id.clone());
+        s.clock = 5.0;
+        s.show(Arc::new(f.clone()));
+        assert_eq!(s.stirred(), 1.0);
+        f.hosts[1].members.push(crate::sampler::Member {
+            pid: 9,
+            depth: 1,
+            name: "git".into(),
+            ..Default::default()
+        });
+        s.show(Arc::new(f));
+        assert_eq!(s.stirred(), 0.0);
+        assert_eq!(s.sprouts.iter().collect::<Vec<_>>(), ["/git"]);
     }
 
     #[test]

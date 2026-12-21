@@ -269,6 +269,8 @@ pub fn frames() -> Vec<Frame> {
                             } else {
                                 names[m % names.len()].into()
                             },
+                            title: (m % names.len() == 0 && m > 0)
+                                .then(|| "browser-mcp".to_string()),
                             cpu: if x.data.status == "Working" {
                                 (wave(i + m) * 40.0 * 10.0).round() / 10.0
                             } else {

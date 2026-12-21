@@ -5,7 +5,9 @@ pub mod discover;
 pub mod log;
 pub mod procs;
 pub mod redact;
+mod title;
 pub use children::Subagent;
+pub use title::is_launcher;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,8 +25,17 @@ pub struct Member {
     pub pid: u32,
     pub depth: u32,
     pub name: String,
+    /// The tool a runtime or launcher runs, when its arguments name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub cpu: f32,
     pub rss: u64,
+}
+
+impl Member {
+    pub fn label(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// One agent process group.
@@ -278,6 +289,7 @@ impl Sampler {
                     pid: *child,
                     depth: *depth,
                     name: proc.name.clone(),
+                    title: proc.title.clone(),
                     cpu: round1(proc.cpu),
                     rss: proc.rss,
                 });

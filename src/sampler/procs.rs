@@ -3,9 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{
+    CpuRefreshKind, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
+};
 
 use super::redact::exe_name;
+use super::title::{is_launcher, title};
 
 pub const PROVIDERS: &[(&str, &str)] = &[
     ("codex", "Codex"),
@@ -31,6 +34,8 @@ pub struct Proc {
     pub parent: u32,
     /// Executable name without a `.exe` suffix.
     pub name: String,
+    /// The tool a launcher runs.
+    pub title: Option<String>,
     /// Start time, seconds since the epoch.
     pub start: f64,
     /// CPU since the last sample; 100 is one busy logical CPU.
@@ -122,6 +127,8 @@ impl Table {
             .without_tasks()
             .with_user(UpdateKind::Always);
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[me]), true, own);
+        // Windows scales process usage by the length of this list; empty means always 0%.
+        sys.refresh_cpu_list(CpuRefreshKind::nothing());
         let uid = sys.process(me).and_then(|p| p.user_id()).cloned();
         Table {
             sys,
@@ -172,6 +179,9 @@ impl Table {
             if may_be_agent(&row.name) {
                 row.argv = os_strings(p.cmd(), 16);
                 row.agent = provider(&row.name, &row.argv);
+            }
+            if row.agent.is_none() && is_launcher(&row.name) {
+                row.title = title(&row.name, &os_strings(p.cmd(), 16));
             }
             rows.insert(row.pid, row);
         }

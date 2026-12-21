@@ -122,3 +122,81 @@ fn timestamps() {
     );
     assert_eq!(epoch(Some(&json!(5))), 0);
 }
+
+#[test]
+fn plans_update_without_capturing_messages() {
+    let mut log = Log::new();
+    log.ingest(&json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan","arguments":json!({"plan":[{"step":"Check totals","status":"in_progress"}],"explanation":"private"}).to_string()}}));
+    assert_eq!(log.data.tasks[0].title, "Check totals");
+    assert!(
+        !serde_json::to_string(&log.data)
+            .unwrap()
+            .contains("private")
+    );
+    for input in [
+        json!({"items":[{"content":"Read","status":"in_progress"},{"content":"Write"},{"content":"Test"}]}),
+        json!({"advance":true}),
+        json!({"done":[2],"start":3}),
+    ] {
+        log.ingest(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__ccd_turn__update_plan","input":input}]}}));
+    }
+    assert_eq!(log.data.done(), 2);
+    assert_eq!(log.data.tasks[2].status, "Working");
+    log.data.plan("wrap_up", &json!({}));
+    assert_eq!(log.data.done(), 3);
+    log.data.plan("TodoWrite", &json!({"todos":[]}));
+    assert!(log.data.tasks.is_empty());
+    log.data
+        .plan("TaskCreate", &json!({"subject":"x".repeat(180)}));
+    log.data
+        .plan("TaskUpdate", &json!({"taskId":"1","status":"completed"}));
+    assert_eq!(log.data.tasks[0].title.len(), 160);
+    assert_eq!(log.data.done(), 1);
+}
+
+#[test]
+fn child_rollout_links_only_to_parent() {
+    use crate::sampler::{Session, children};
+    let mut log = Log::new();
+    log.ingest(&json!({"type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","agent_nickname":"Scout"}}}}}));
+    let mut sessions = vec![
+        Session {
+            agent: "Codex".into(),
+            id: "child-session".into(),
+            data: log.snapshot().data,
+            ..Default::default()
+        },
+        Session {
+            agent: "Codex".into(),
+            data: LogData {
+                sid: "parent".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ];
+    children::link(&mut sessions);
+    assert!(sessions[0].subagents.is_empty());
+    assert_eq!(sessions[1].subagents[0].name, "Scout");
+    assert_eq!(
+        sessions[1].subagents[0].session.as_deref(),
+        Some("child-session")
+    );
+}
+
+#[test]
+fn workflow_metadata_skips_model_calls() {
+    let dir = temp_dir("children");
+    let root = dir.join("session/subagents");
+    for sub in ["workflows/wf_a", "model-calls"] {
+        let folder = root.join(sub);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("agent-1.meta.json"),json!({"agentType":"Explore","finished":true,"description":"Find routes","message":"private"}).to_string()).unwrap();
+    }
+    let mut index = crate::sampler::children::Index::default();
+    let list = index.scan(&dir.join("session.jsonl"), 0.0);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].status, "Done");
+    assert_eq!(list[0].description, "Find routes");
+    std::fs::remove_dir_all(dir).unwrap();
+}

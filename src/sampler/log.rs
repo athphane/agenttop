@@ -1,6 +1,6 @@
 //! Incremental reader for one Codex rollout or Claude Code transcript (JSON lines).
 //!
-//! Only identifiers, states, token counts, commands and file paths are kept. Messages,
+//! Only identifiers, states, token counts, commands, file paths and clipped task labels are kept. Messages,
 //! tool output, edit payloads and reasoning are never stored.
 
 use std::collections::VecDeque;
@@ -49,6 +49,9 @@ pub struct Action {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LogData {
+    pub tasks: Vec<Task>,
+    pub parent: String,
+    pub nickname: String,
     pub model: String,
     pub branch: String,
     pub origin: String,
@@ -64,9 +67,120 @@ pub struct LogData {
     pub limit: Option<i64>,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Task {
+    pub id: usize,
+    pub title: String,
+    pub status: &'static str,
+}
+
+pub fn caption(raw: &str) -> String {
+    super::redact::display_command(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect()
+}
+
+fn phase(v: &Value) -> &'static str {
+    match s(v, "status") {
+        "completed" => "Done",
+        "in_progress" => "Working",
+        _ => "Pending",
+    }
+}
+
+impl LogData {
+    pub fn done(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status == "Done").count()
+    }
+    fn plan(&mut self, name: &str, v: &Value) {
+        let tasks = &mut self.tasks;
+        if name.ends_with("wrap_up") || v["wrap_up"] == true {
+            for t in tasks {
+                t.status = "Done";
+            }
+            return;
+        }
+        if let Some(list) = ["items", "todos", "plan"]
+            .iter()
+            .find_map(|k| v[*k].as_array())
+        {
+            *tasks = list
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let title = caption(&or_str(item, "content", s(item, "step")));
+                    (!title.is_empty()).then(|| Task {
+                        id: i + 1,
+                        title,
+                        status: phase(item),
+                    })
+                })
+                .collect();
+            return;
+        }
+        if name == "TaskCreate" {
+            let title = caption(s(v, "subject"));
+            if !title.is_empty() {
+                tasks.push(Task {
+                    id: tasks.last().map_or(1, |t| t.id + 1),
+                    title,
+                    status: phase(v),
+                });
+            }
+            return;
+        }
+        if name == "TaskUpdate" {
+            let Some(id) = v["taskId"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .or_else(|| v["taskId"].as_u64().map(|n| n as usize))
+            else {
+                return;
+            };
+            if v["status"] == "deleted" {
+                tasks.retain(|t| t.id != id);
+            } else if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+                if v["status"].is_string() {
+                    t.status = phase(v);
+                }
+                if !s(v, "subject").is_empty() {
+                    t.title = caption(s(v, "subject"));
+                }
+            }
+            return;
+        }
+        if v["advance"] == true {
+            if let Some(t) = tasks.iter_mut().find(|t| t.status == "Working") {
+                t.status = "Done";
+            }
+            if let Some(t) = tasks.iter_mut().find(|t| t.status == "Pending") {
+                t.status = "Working";
+            }
+        }
+        for t in tasks {
+            if v["done"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == t.id))
+            {
+                t.status = "Done";
+            }
+            if v["start"] == t.id {
+                t.status = "Working";
+            }
+        }
+    }
+}
+
 impl Default for LogData {
     fn default() -> Self {
         LogData {
+            tasks: vec![],
+            parent: String::new(),
+            nickname: String::new(),
             model: String::new(),
             branch: String::new(),
             origin: String::new(),
@@ -260,6 +374,22 @@ impl Log {
             );
             return;
         }
+        if matches!(
+            name,
+            "TodoWrite"
+                | "update_plan"
+                | "mcp__ccd_turn__update_plan"
+                | "wrap_up"
+                | "mcp__ccd_turn__wrap_up"
+                | "TaskCreate"
+                | "TaskUpdate"
+        ) {
+            if let Some(raw) = args.as_str() {
+                args = serde_json::from_str(raw).unwrap_or_default();
+            }
+            self.data.plan(name, &args);
+            return;
+        }
         let shell = matches!(name, "Bash" | "exec_command" | "shell_command" | "shell");
         if !shell
             && !matches!(
@@ -396,6 +526,12 @@ impl Log {
                     .is_some_and(|m| m.contains_key("subagent"))
                 {
                     d.origin = "Subagent".into();
+                    let spawn = &p["source"]["subagent"]["thread_spawn"];
+                    d.parent = s(spawn, "parent_thread_id").to_owned();
+                    d.nickname = caption(s(spawn, "agent_nickname"));
+                    if d.nickname.is_empty() {
+                        d.nickname = caption(s(spawn, "agent_path"));
+                    }
                 }
             }
             "turn_context" | "token_usage_record" => {
@@ -564,6 +700,9 @@ impl Log {
         if self.identity != identity || self.pos > size {
             *self = Log::new();
             self.identity = identity;
+        }
+        if size == self.pos {
+            return Ok(self.snapshot());
         }
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();

@@ -152,33 +152,3 @@ pub fn arc(cx: f32, cy: f32, r: f32, a: f32, b: f32, steps: usize) -> Vec<[f32; 
         })
         .collect()
 }
-
-/// A soft radial glow: a triangle fan from `color` at the centre to clear at radius `r`.
-pub fn glow_fan(shape: rune::Shape, cx: f32, cy: f32, r: f32, color: Color) -> rune::Shape {
-    const STEPS: usize = 28;
-    let clear = Color { a: 0.0, ..color };
-    let mid = Color {
-        a: color.a * 0.3,
-        ..color
-    };
-    let at = |a: f32, k: f32| [cx + r * k * a.cos(), cy + r * k * a.sin()];
-    let mut points = Vec::with_capacity(STEPS * 9);
-    let mut colors = Vec::with_capacity(STEPS * 9);
-    for i in 0..STEPS {
-        let a = std::f32::consts::TAU * i as f32 / STEPS as f32;
-        let b = std::f32::consts::TAU * (i + 1) as f32 / STEPS as f32;
-        let (ia, ib, oa, ob) = (at(a, 0.35), at(b, 0.35), at(a, 1.0), at(b, 1.0));
-        points.extend([[cx, cy], ia, ib, ia, oa, ob, ia, ob, ib]);
-        colors.extend([color, mid, mid, mid, clear, clear, mid, clear, mid]);
-    }
-    shape.triangles(points, colors)
-}
-
-/// A small deterministic hash in 0..1, for stable scatter.
-pub fn hash01(n: u32) -> f32 {
-    let mut x = n.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x2c1b_3c6d);
-    x ^= x >> 12;
-    (x & 0xffff) as f32 / 65535.0
-}

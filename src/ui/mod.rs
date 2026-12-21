@@ -7,6 +7,7 @@ mod inspector;
 mod monitor;
 mod orbit;
 mod theme;
+mod tree;
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -28,6 +29,8 @@ pub enum View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detail {
     Commands,
+    Tasks,
+    Tree,
     Files,
     Stats,
 }
@@ -75,11 +78,12 @@ pub struct State {
     host: String,
     pub copied_until: f64,
     pub clock: f64,
-    /// Orbit animation time in milliseconds; advances only while an agent works.
-    pub elapsed: f64,
+    pub inspect: bool,
+    folded: std::collections::HashSet<u32>,
+    pub flash: rune::Live<f32>,
+    pulse_until: f64,
+    pulse_tick: f64,
     pub order: Vec<String>,
-    /// Per session: the newest action time seen, and when its pulse started.
-    pub pulses: Vec<(String, i64, f64)>,
     /// Chart hover: metric and pointer x as a fraction of the plot width.
     pub hover: Option<(bool, f32)>,
 }
@@ -112,9 +116,12 @@ impl State {
                 .unwrap_or_else(|| "Local".into()),
             copied_until: 0.0,
             clock: 0.0,
-            elapsed: 0.0,
+            inspect: false,
+            folded: Default::default(),
+            flash: rune::Live::new(0.0),
+            pulse_until: 0.0,
+            pulse_tick: 0.0,
             order: Vec::new(),
-            pulses: Vec::new(),
             hover: None,
         }
     }
@@ -139,21 +146,27 @@ impl State {
                 self.order.push(id.to_string());
             }
         }
-        for s in &frame.sessions {
-            let newest = s.live.first().or(s.actions.first()).map_or(0, |a| a.at);
-            match self.pulses.iter_mut().find(|p| p.0 == s.id) {
-                Some(p) if p.1 != newest => {
-                    p.1 = newest;
-                    if s.data.status == "Working" && !self.paused {
-                        p.2 = self.elapsed;
-                    }
-                }
-                Some(_) => {}
-                None => self.pulses.push((s.id.clone(), newest, -2000.0)),
-            }
+        // Only the focused node pulses. Unrelated background traffic and
+        // repeated process samples leave the animation clock asleep.
+        if self.orbit()
+            && !self.paused
+            && let Some(old) = self.selected_session()
+            && let Some(next) = frame.sessions.iter().find(|x| x.id == old.id)
+            && next.data.status == "Working"
+            && (old.data.status != next.data.status
+                || old.events.first() != next.events.first()
+                || old.data.tasks != next.data.tasks)
+        {
+            self.pulse_until = self.clock + PULSE_SECONDS;
         }
-        self.pulses
-            .retain(|p| frame.sessions.iter().any(|s| s.id == p.0));
+        if !self.folded.is_empty() {
+            self.folded.retain(|pid| {
+                frame
+                    .hosts
+                    .iter()
+                    .any(|h| h.members.iter().any(|p| p.pid == *pid))
+            });
+        }
         self.frame = frame;
     }
 
@@ -258,16 +271,25 @@ impl State {
     /// Changes the selected row. The inspector's command search and expanded row belong to one
     /// session or process, so they reset when the selection moves to another.
     pub fn select(&mut self, key: String) {
+        if self.orbit() && self.selection != key && !self.paused {
+            self.pulse_until = self.clock + PULSE_SECONDS;
+        }
         self.selection = key;
         let next = self
             .selected()
             .and_then(|r| r.session().map(|s| s.id.clone()))
             .unwrap_or_else(|| self.selection.clone());
         if next != self.action_scope {
+            self.folded.clear();
             self.action_scope = next;
             self.action_search = TextEdit::default();
             self.expanded.clear();
         }
+    }
+
+    fn toggle_tree(&mut self) {
+        self.inspect = !(self.inspect && self.detail == Detail::Tree);
+        self.detail = Detail::Tree;
     }
 
     pub fn choose(&mut self, key: String) {
@@ -407,7 +429,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
             let mut sampler = Sampler::new();
             loop {
                 let tick = std::time::Instant::now();
-                if tx.send(sampler.sample()).is_err() {
+                if tx.send(sampler.tick()).is_err() {
                     break;
                 }
                 waker();
@@ -421,8 +443,11 @@ fn setup(s: &mut State, waker: rune::Waker) {
         .ok();
 }
 
+const PULSE_SECONDS: f64 = 0.65;
+
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+
     s.clock = clock;
     if let Some(rx) = &s.rx {
         loop {
@@ -434,8 +459,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                         s.last_frame = clock;
                         if !s.problem.is_empty() {
                             s.problem.clear();
+                            changed = true;
                         }
-                        changed = true;
+                        changed |= !s.paused;
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -462,20 +488,24 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.copied_until = 0.0;
         changed = true;
     }
-    // Animate the orbit at a bounded rate while a shown agent works.
-    let moving =
-        s.orbit() && !s.paused && s.frame.sessions.iter().any(|x| x.data.status == "Working");
-    // poll can run every display frame, so step only when 100 ms of clock have passed.
-    if moving {
-        let now = (clock * 1000.0) as _;
-        if now - s.elapsed >= 100.0 || now < s.elapsed {
-            s.elapsed = now;
-            changed = true;
-            tx.instant();
+    // Vary only the selected halo while its brief pulse is active.
+    if s.orbit() && !s.paused && clock < s.pulse_until && !s.frame.sessions.is_empty() {
+        let dt = clock - s.pulse_tick;
+        if dt >= 1.0 / 30.0 {
+            let progress = (1.0 - (s.pulse_until - clock) / PULSE_SECONDS).clamp(0.0, 1.0) as f32;
+            s.flash
+                .set(0.7 * (progress * std::f32::consts::PI).sin() * (1.0 - progress));
+            s.pulse_tick = clock;
         }
-        tx.wake_after(Duration::from_millis(100));
+        tx.wake_after(Duration::from_secs_f64(
+            (s.pulse_tick + 1.0 / 30.0 - clock).max(0.001),
+        ));
+    } else {
+        if !s.paused && s.flash.get() != 0.0 {
+            s.flash.set(0.0);
+        }
+        tx.wake_after(Duration::from_millis(1000));
     }
-    tx.wake_after(Duration::from_millis(1000));
     changed
 }
 
@@ -491,6 +521,7 @@ fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &k.key {
+        Key::Escape if s.orbit() => s.inspect = false,
         Key::Up => s.move_selection(-1),
         Key::Down => s.move_selection(1),
         Key::Text(t) if t == " " => s.toggle_pause(),
@@ -538,12 +569,14 @@ pub fn vrule() -> El {
 
 /// Smoked glass with a top-lit hairline rim.
 pub fn panel() -> El {
+    glass().backdrop_blur(14.0)
+}
+fn glass() -> El {
     col()
         .fill(panel_bg())
         .border_gradient(1.0, Color::srgba(0xd8ae7055), Color::srgba(0xd8ae7014))
         .radius(4.0)
         .clip_rounded(4.0)
-        .backdrop_blur(14.0)
 }
 
 /// A text button with an optional outline.
@@ -645,34 +678,44 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(monitor::table(s, cx, w))
     };
     let inspector_w = if s.orbit() {
-        (w * 0.29).min(420.0)
+        (w * 0.29).clamp(290.0, 420.0)
     } else if slim {
         300.0
     } else {
         (w * 0.31).min(422.0)
     };
-    body = body.child(
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(if slim { 12.0 } else { 16.0 })
-            .child(main)
-            .child(panel().w(inspector_w).h_full().child(inspector::view(s))),
-    );
+    let mut main_row = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(if slim { 12.0 } else { 16.0 })
+        .child(main);
+    if !s.orbit() || s.inspect {
+        main_row = main_row.child(
+            (if s.orbit() {
+                col()
+                    .gradient(Color::srgba(0x1e171346), Color::srgba(0x100b0a94))
+                    .border_gradient(1.0, Color::srgba(0xf6d29836), Color::srgba(0xe9c5830c))
+                    .radius(15.0)
+                    .clip_rounded(15.0)
+            } else {
+                panel()
+            })
+            .w(inspector_w)
+            .h_full()
+            .key("inspector")
+            .transition(rune::Transition::offset(18.0, 0.0).combined(rune::Transition::opacity()))
+            .child(inspector::view(s)),
+        );
+    }
+    body = body.child(main_row);
     body = body.child(footer(s, slim));
-    let f = &s.frame;
-    let procs: usize = f.hosts.iter().map(|h| h.members.len()).sum();
     el().w_full()
         .h_full()
         .fill(window_bg())
-        .child(backdrop::view(
-            w,
-            h,
-            s.elapsed as f32,
-            format!("AGENT ARCHIVE INDEX 01.20     {:02}", f.sessions.len()),
-            format!("AGENTTOP.ARCHIVAL     {procs} PROC     LOCAL INTEL UNIT"),
-        ))
+        .child(rune::memo("room", (w.to_bits(), h.to_bits()), || {
+            backdrop::view(w, h)
+        }))
         .child(body)
 }
 
@@ -769,7 +812,7 @@ fn footer(s: &State, slim: bool) -> El {
     let f = &s.frame;
     let procs: usize = f.hosts.iter().map(|h| h.members.len()).sum();
     let cpu = f.cpu.map_or("—".to_string(), |c| format!("{c:.1}% CPU"));
-    let caption = |t: String| text(t.to_uppercase()).font(micro(9.0)).color(muted());
+    let caption = |t: String| text(t.to_uppercase()).font(micro(9.0)).color(subtle());
     if s.orbit() {
         return row()
             .w_full()
@@ -780,10 +823,12 @@ fn footer(s: &State, slim: bool) -> El {
             )))
             .child(el().grow(1.0))
             .child(caption(
-                if slim {
-                    "Up to 48 logged actions per session"
+                if f.hosts.iter().any(|h| h.count > 1) {
+                    "* Shared CPU and RAM"
+                } else if slim {
+                    "CPU %  /  RAM"
                 } else {
-                    "Ring shows up to 48 actions for the selected session"
+                    "Outer   Sessions     /     Inner   Actions"
                 }
                 .into(),
             ));
@@ -822,10 +867,45 @@ fn demo_scene(s: &mut State) {
 }
 
 pub fn run() {
-    rune::run(AppSpec::<State> {
+    rune::App::new(AppSpec::<State> {
         min_size: Some((860.0, 580.0)),
         scenes: &[
             ("demo", demo_scene),
+            ("dense", |s| {
+                demo_scene(s);
+                let mut frame = (*s.frame).clone();
+                for i in 0..7 {
+                    let mut session = frame.sessions[i % 6].clone();
+                    session.id = format!("extra-{i}");
+                    session.project = format!("worker-{:02}", i + 1);
+                    frame.hosts[i % 6].count = 2;
+                    frame.sessions.push(session);
+                }
+                let session = &mut frame.sessions[1];
+                session.actions = session
+                    .actions
+                    .iter()
+                    .cycle()
+                    .take(48)
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let mut a = a.clone();
+                        a.seq = i as i64 + 1;
+                        a
+                    })
+                    .collect();
+                s.show(Arc::new(frame));
+            }),
+            ("tree", |s| {
+                demo_scene(s);
+                s.inspect = true;
+                s.detail = Detail::Tree;
+            }),
+            ("tasks", |s| {
+                demo_scene(s);
+                s.inspect = true;
+                s.detail = Detail::Tasks;
+            }),
             ("monitor", |s| {
                 demo_scene(s);
                 s.mode(false);
@@ -849,6 +929,7 @@ pub fn run() {
             }),
             ("files", |s| {
                 demo_scene(s);
+                s.inspect = true;
                 s.detail = Detail::Files;
             }),
         ],
@@ -861,5 +942,40 @@ pub fn run() {
             State::new,
             view,
         )
-    });
+    })
+    .ambient_fps(60.0)
+    .unfocused_fps(30.0)
+    .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animation_reacts_to_work_and_ignores_repeated_samples() {
+        let mut s = State::new();
+        let mut f = demo::frames().pop().unwrap();
+        s.show(Arc::new(f.clone()));
+        s.select(f.sessions[1].id.clone());
+        assert_eq!(s.pulse_until, PULSE_SECONDS);
+        s.clock = 3.0;
+        f.at += 3;
+        s.show(Arc::new(f.clone()));
+        assert!(s.pulse_until < s.clock);
+        f.sessions[1].data.tasks[2].status = "Done";
+        s.show(Arc::new(f));
+        assert_eq!(s.pulse_until, 3.0 + PULSE_SECONDS);
+    }
+
+    #[test]
+    fn selection_scopes_tasks_to_the_session() {
+        let mut s = State::new();
+        demo_scene(&mut s);
+        assert_eq!(s.selected_session().unwrap().subagents.len(), 2);
+        s.select(s.order[0].clone());
+        assert!(s.selected_session().unwrap().data.tasks.is_empty());
+        s.mode(false);
+        assert!(s.selected_session().unwrap().subagents.is_empty());
+    }
 }

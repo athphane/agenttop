@@ -1,9 +1,11 @@
 //! Read-only local agent sampler: one `Frame` per second.
 
+mod children;
 pub mod discover;
 pub mod log;
 pub mod procs;
 pub mod redact;
+pub use children::Subagent;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,6 +48,7 @@ pub struct Host {
 pub struct Session {
     #[serde(flatten)]
     pub data: LogData,
+    pub subagents: Vec<Subagent>,
     pub agent: String,
     pub pid: u32,
     pub id: String,
@@ -181,10 +184,18 @@ fn server_role(argv: &[String]) -> (bool, bool) {
     (server, daemon)
 }
 
+#[derive(Clone)]
+struct HostSample {
+    hosts: Vec<Host>,
+    argv: Vec<Vec<String>>,
+}
+
 pub struct Sampler {
+    previous: Option<HostSample>,
     table: Table,
     logs: HashMap<PathBuf, Log>,
     rollouts: RolloutIndex,
+    children: children::Index,
     home: PathBuf,
     claude: PathBuf,
 }
@@ -203,7 +214,9 @@ impl Sampler {
 
     pub fn with_dirs(home: PathBuf, claude: PathBuf, codex: PathBuf) -> Sampler {
         Sampler {
+            previous: None,
             table: Table::new(),
+            children: Default::default(),
             logs: HashMap::new(),
             rollouts: RolloutIndex::new(&codex),
             home,
@@ -211,10 +224,10 @@ impl Sampler {
         }
     }
 
-    pub fn sample(&mut self) -> Frame {
-        let rows = &self.table.sample();
-        let has_cpu = self.table.has_cpu();
-        let families = groups(rows);
+    fn sample_hosts(&mut self) -> HostSample {
+        let table = self.table.sample();
+        let families = groups(&table);
+        let rows = &table;
         let wanted: Vec<u32> = families
             .iter()
             .flat_map(|(pid, family)| {
@@ -230,8 +243,6 @@ impl Sampler {
             })
             .collect();
         let details = self.table.details(&wanted);
-        let home = self.home.to_string_lossy().into_owned();
-        let now = now();
 
         let mut hosts: Vec<Host> = Vec::new();
         let mut host_argv: Vec<Vec<String>> = Vec::new();
@@ -301,6 +312,39 @@ impl Sampler {
             host_argv.push(argv);
         }
 
+        HostSample {
+            hosts,
+            argv: host_argv,
+        }
+    }
+
+    pub fn sample(&mut self) -> Frame {
+        let snapshot = self.sample_hosts();
+        self.sessions(snapshot)
+    }
+
+    // The Windows process snapshot is costly. After the first CPU delta,
+    // reuse one clean host sample for one tick, still tailing logs every tick.
+    pub fn tick(&mut self) -> Frame {
+        let snapshot = self.previous.take().unwrap_or_else(|| {
+            let fresh = self.sample_hosts();
+            if cfg!(windows) && self.table.has_cpu() {
+                self.previous = Some(fresh.clone());
+            }
+            fresh
+        });
+        self.sessions(snapshot)
+    }
+
+    fn sessions(&mut self, snapshot: HostSample) -> Frame {
+        let HostSample {
+            mut hosts,
+            argv: host_argv,
+        } = snapshot;
+        self.children.begin();
+        let has_cpu = self.table.has_cpu();
+        let home = self.home.to_string_lossy().into_owned();
+        let now = now();
         // Transcripts for each host. Where the OS lists no open files, match Codex rollouts.
         let open: Vec<Option<Vec<PathBuf>>> = hosts
             .iter()
@@ -328,7 +372,6 @@ impl Sampler {
         let mut logs: HashMap<PathBuf, Log> = HashMap::new();
         let mut items: Vec<Session> = Vec::new();
         for (i, host) in hosts.iter_mut().enumerate() {
-            let p = &rows[&host.pid];
             let (paths, cwd) = match host.agent.as_str() {
                 "Codex" => {
                     let paths = match &open[i] {
@@ -347,7 +390,7 @@ impl Sampler {
                 "Claude" => discover::claude_sessions(
                     &self.claude,
                     host.pid,
-                    p.start,
+                    host.start as f64,
                     &host.cwd,
                     &host_argv[i],
                     open[i].as_deref(),
@@ -383,6 +426,11 @@ impl Sampler {
                     data.status = "Quiet".into();
                 }
                 items.push(Session {
+                    subagents: if host.agent == "Claude" {
+                        self.children.scan(&path, now)
+                    } else {
+                        vec![]
+                    },
                     data,
                     agent: host.agent.clone(),
                     pid: host.pid,
@@ -454,6 +502,7 @@ impl Sampler {
             };
             d.project = project_name(&d.data.cwd, &home);
         }
+        children::link(&mut items);
         items.sort_by(|a, b| {
             (a.data.status != "Working", -a.data.last, &a.id).cmp(&(
                 b.data.status != "Working",

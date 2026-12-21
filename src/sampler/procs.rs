@@ -184,11 +184,18 @@ impl Table {
             return HashMap::new();
         }
         let ids: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+        // On Windows command lines and inherited thread tags are launch data.
+        // Still refresh cwd, which a running shell can change.
+        let launch = if cfg!(windows) {
+            UpdateKind::OnlyIfNotSet
+        } else {
+            UpdateKind::Always
+        };
         let kind = ProcessRefreshKind::nothing()
             .without_tasks()
             .with_cwd(UpdateKind::Always)
-            .with_environ(UpdateKind::Always)
-            .with_cmd(UpdateKind::Always);
+            .with_environ(launch)
+            .with_cmd(launch);
         self.sys
             .refresh_processes_specifics(ProcessesToUpdate::Some(&ids), false, kind);
         let mut out = HashMap::new();
@@ -245,6 +252,10 @@ pub fn groups(rows: &HashMap<u32, Proc>) -> Vec<(u32, Vec<(u32, u32)>)> {
             (same && runtime).then_some(parent)
         })
         .collect();
+    // Stable sibling order keeps process branches in place across samples.
+    for kids in children.values_mut() {
+        kids.sort_unstable_by(|a, b| b.cmp(a));
+    }
     let mut out = Vec::new();
     let leads: Vec<u32> = agents
         .keys()

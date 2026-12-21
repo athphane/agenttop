@@ -4,14 +4,21 @@ Agenttop is a desktop monitor for local AI coding agents on Linux, Windows and m
 
 [Build and install](#build-and-test) · [Session monitor](#using-the-window) · [Activity and files](#activity-and-files)
 
-![Orbit shows six sessions around a circular action history, with a running test command in the inspector](docs/screenshots/orbit.png)
+![Archive showing six sessions and the selected session’s action ring](docs/screenshots/orbit.png)
 
 *All screenshots show the desktop app running with sample data (`agenttop --snap out.png --scene demo` in a debug build).*
 
-## Orbit and the inspector
+## Archive and the inspector
 
-**Orbit** opens first. Click any polygon to select that session. Its shape is stable for that session ID. Moving polygons and traveling dots indicate working agents. A pulse marks a new observed action. The center traces a family of twisted polar curves. More file operations change the number of lobes, and more actions add curves. Read up to 48 actions clockwise starting at twelve. The outer agents show the latest 16 each. Green represents a shell command, gold a write target, blue a read, and red a failure. A command with a possible write uses gold. A gold mark alone does not confirm a successful edit.
+**Archive** opens first. Select an agent on the outer ring. Use the arrows to move through all sessions, including those beyond the current group of eight or twelve. The inner ring shows up to 48 actions clockwise from twelve, newest first. Click an action to open the corresponding command or file. **Details** toggles the inspector and **Esc** closes it when a text field is not focused.
 
+- The two numbers beside each project show CPU as a percentage of one core and RAM in MiB (M) or GiB (G). An asterisk means several sessions share the same process group. The pale arc shows context usage and turns red above 85%. Hover over the agent for details.
+- **Tree** opens the selected agent’s subagents and process hierarchy. Click the selected dial node again to toggle it. Use + or − to fold a process branch and hover for its PID. Follow linked Codex children and their parent from Archive. Shared processes show group usage.
+- **Tasks** shows the selected session's plan and subagents in Archive and Monitor. Click the center label to open it. The inner amber arc on an agent shows completed steps. Small satellite dots indicate active subagents (up to six).
+
+![Tasks and subagents in the open inspector](docs/screenshots/tasks.png)
+
+- Plans come from Claude Code and Codex tool calls. A plan outside the initial 4 MiB transcript tail may be missing. Claude subagents come from local metadata, including workflows. Unfinished agents with recent transcript activity appear as Working for five minutes. Codex children appear when their rollouts and the parent are both detected. A missing plan or child record does not establish that no work occurred.
 - **Commands** shows sampled running commands first, then recent logged calls, with time, working directory and outcome. Expand **Details** to select and copy the displayed command. The command display is read-only.
 - **Files** lists reads, edits, writes, moves and deletes where the tool reported a file. A completed tool result confirms that the tool reported success. **Inferred** marks possible shell targets such as redirections, tee, sed -i and file copies. Open Details for the associated command. Relative paths use the displayed working directory. Shell substitutions, scripts, changing directories within a command and tools that write indirectly can defeat this inference.
 - **Stats** shows tokens, events and process group resources. **Monitor** returns to the table and charts. Each inspector has its own filter for commands or file paths.
@@ -38,7 +45,7 @@ Open **Activity** to follow events across projects. Select an event and open **F
 
 ## What the numbers mean
 
-A background thread samples the current user's process table every second. CPU is the change in user and system CPU time. One fully busy logical CPU is 100%. New processes need two samples for a CPU delta. Very short processes may be missed. RSS sums resident pages across processes, so shared library pages can count more than once. A server with multiple sessions contributes its group to totals once. Per-session CPU and memory cannot be separated inside a shared process.
+A background thread checks transcripts every second. It samples the current user's process table every two seconds on Windows after the first two readings, and every second on other platforms. CPU is the change in user and system CPU time. One fully busy logical CPU is 100%. New processes need two samples for a CPU delta. Very short processes may be missed. RSS sums resident pages across processes, so shared library pages can count more than once. A server with multiple sessions contributes its group to totals once. Per-session CPU and memory cannot be separated inside a shared process.
 
 **Working** means a recent turn or tool event with no subsequent completion. **Quiet** means five minutes have passed without another event. **Idle** means a turn completed or stopped. **Running** is a live process without a matched transcript. **Unknown** means the log lacks a recognized state. A dash indicates an unavailable value.
 
@@ -48,7 +55,7 @@ Gemini CLI, OpenCode, Aider, Cursor Agent and Copilot have process-level detecti
 
 The sampler reads command and file events from Codex and Claude Code. It checks live child shells and directly launched Codex commands in the process table. For Codex it checks the thread ID tag to match running commands to sessions, including on a shared server. Unattributed shared commands appear under Processes. A quick command can finish between samples and only appear in history once the log updates. No file watcher is installed. A tool without a matching result stays Requested or Returned.
 
-Command arguments, project paths, process names and identifiers are visible locally. Common credentials are masked and typical heredoc bodies are omitted. Commands are clipped at 4,096 characters. Redaction is best effort. Review before screen sharing, exporting a snapshot, copying text or taking screenshots. The app does not display transcript messages, tool output, file contents from edit payloads, or reasoning. It does not persist a separate activity log.
+Task titles and subagent descriptions are redacted on a best-effort basis and limited to 160 characters. Command arguments, project paths, process names and identifiers are visible locally. Common credentials are masked and typical heredoc bodies are omitted. Commands are clipped at 4,096 characters. Redaction is best effort. Review before screen sharing, exporting a snapshot, copying text or taking screenshots. The app does not display transcript messages, tool output, file contents from edit payloads, or reasoning. It does not persist a separate activity log.
 
 ## Platforms
 
@@ -70,4 +77,4 @@ cargo install --path .
 
 `cargo install` puts `agenttop` in `~/.cargo/bin`. To add a Linux menu entry, copy `packaging/agenttop.desktop` to `~/.local/share/applications/` and `packaging/agenttop.svg` to `~/.local/share/icons/hicolor/scalable/apps/`.
 
-Run `agenttop --once` to print one JSON snapshot, including commands and paths. CPU totals need a second sample. Debug builds can render without a window: `agenttop --snap out.png --scene demo|monitor|activity|processes|files --size 1320x850`. Screenshots of live data may contain private project names.
+Run `agenttop --once` to print one JSON snapshot, including commands and paths. CPU totals need a second sample. Debug builds can render without a window: `agenttop --snap out.png --scene demo|tree|tasks|monitor|activity|processes|files --size 1320x850`. Screenshots of live data may contain private project names.

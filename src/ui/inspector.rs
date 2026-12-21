@@ -124,21 +124,39 @@ pub fn view(s: &State) -> El {
                     .child(
                         row()
                             .w_full()
+                            .gap(10.0)
                             .child(
                                 tab("commands", "Commands", s.detail == Detail::Commands, 36.0)
+                                    .px(3.0)
                                     .on_press(|s: &mut State| s.detail = Detail::Commands),
                             )
                             .child(
                                 tab("files", "Files", s.detail == Detail::Files, 36.0)
+                                    .px(3.0)
                                     .on_press(|s: &mut State| s.detail = Detail::Files),
                             )
                             .child(
+                                tab("tasks", "Tasks", s.detail == Detail::Tasks, 36.0)
+                                    .px(3.0)
+                                    .on_press(|s: &mut State| s.detail = Detail::Tasks),
+                            )
+                            .child(
+                                tab("tree", "Tree", s.detail == Detail::Tree, 36.0)
+                                    .px(3.0)
+                                    .on_press(|s: &mut State| s.detail = Detail::Tree),
+                            )
+                            .child(
                                 tab("stats", "Stats", s.detail == Detail::Stats, 36.0)
+                                    .px(3.0)
                                     .on_press(|s: &mut State| s.detail = Detail::Stats),
                             ),
                     ),
             );
-            if s.detail == Detail::Stats {
+            if s.detail == Detail::Tree {
+                out = out.child(super::tree::view(s, x));
+            } else if s.detail == Detail::Tasks {
+                out = out.child(tasks(x));
+            } else if s.detail == Detail::Stats {
                 out = out.child(stats(s, x));
             } else {
                 out = out.child(action_list(s, x, s.detail == Detail::Files));
@@ -152,6 +170,98 @@ pub fn view(s: &State) -> El {
     out
 }
 
+fn tasks(x: &Session) -> El {
+    let list = &x.data.tasks;
+    let mut body = col()
+        .w_full()
+        .px(16.0)
+        .py(18.0)
+        .gap(10.0)
+        .child(section(format!(
+            "Tasks   {} / {}",
+            x.data.done(),
+            list.len()
+        )));
+    if list.is_empty() {
+        body = body.child(dim("No plan recorded"));
+    } else {
+        body = body.child(row().w_full().gap(2.0).children(list.iter().map(|t| {
+            el().grow(1.0).h(3.0).fill(match t.status {
+                "Done" => cream(),
+                "Working" => accent(),
+                _ => rule(),
+            })
+        })));
+    }
+    for (i, t) in list.iter().enumerate() {
+        let active = t.status == "Working";
+        let color = match t.status {
+            "Done" => cream(),
+            "Working" => accent(),
+            _ => muted(),
+        };
+        body = body.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .px(8.0)
+                .py(8.0)
+                .radius(4.0)
+                .fill(if active {
+                    Color::srgba(0xf5b83d1c)
+                } else {
+                    Color::srgba(0x00000000)
+                })
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(dot(color, 6.0))
+                        .child(mono(
+                            format!("{:02}   {}", i + 1, t.status.to_uppercase()),
+                            11.0,
+                            color,
+                        )),
+                )
+                .child(label(t.title.clone(), 14.0, ink()).w_full()),
+        );
+    }
+    body = body
+        .child(hrule())
+        .child(section(format!("Subagents   {:02}", x.subagents.len())));
+    if x.subagents.is_empty() {
+        body = body.child(dim("No subagents recorded"));
+    }
+    for a in &x.subagents {
+        let color = state_color(&a.status);
+        body = body.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(dot(color, 7.0))
+                .child(
+                    label(a.name.clone(), 14.0, ink())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(a.name.clone()),
+                )
+                .child(mono(a.status.clone(), 12.0, color)),
+        );
+        if !a.description.is_empty() {
+            body = body.child(dim(a.description.clone()).w_full());
+        }
+        body = body.child(hrule());
+    }
+    col()
+        .key(format!("tasks-{}", x.id))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(body)
+        .scroll(ScrollSpec::default())
+}
 fn stats(s: &State, x: &Session) -> El {
     let host = s.host_of(x.pid);
     let d = &x.data;

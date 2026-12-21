@@ -197,6 +197,41 @@ fn session(i: usize, at: i64) -> Session {
             cached: (spec.tokens > 0).then_some(spec.tokens * 7 / 10),
             context: (spec.context > 0).then_some(spec.context),
             limit: (spec.limit > 0).then_some(spec.limit),
+            tasks: if i == 1 {
+                [
+                    ("Trace checkout state", "Done"),
+                    ("Update payment form", "Done"),
+                    ("Verify cart totals", "Working"),
+                    ("Run browser tests", "Pending"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(j, (title, status))| crate::sampler::log::Task {
+                    id: j + 1,
+                    title: title.into(),
+                    status,
+                })
+                .collect()
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        },
+        subagents: if i == 1 {
+            [
+                ("Browser", "Check mobile checkout", "Working"),
+                ("Explore", "Map payment routes", "Done"),
+            ]
+            .into_iter()
+            .map(|(name, description, status)| crate::sampler::Subagent {
+                session: None,
+                name: name.into(),
+                description: description.into(),
+                status: status.into(),
+            })
+            .collect()
+        } else {
+            vec![]
         },
         agent: spec.agent.into(),
         pid: 40_000 + i as u32 * 17,
@@ -225,10 +260,10 @@ pub fn frames() -> Vec<Frame> {
                 .enumerate()
                 .map(|(i, x)| {
                     let names = ["node", "bash", "cargo", "rustc"];
-                    let members: Vec<Member> = (0..1 + i % 4)
+                    let members: Vec<Member> = (0..if i == 1 { 5 } else { 1 + i % 4 })
                         .map(|m| Member {
                             pid: x.pid + m as u32,
-                            depth: m.min(2) as u32,
+                            depth: if m == 4 { 1 } else { m as u32 },
                             name: if m == 0 {
                                 x.agent.to_lowercase()
                             } else {

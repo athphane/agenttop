@@ -8,7 +8,7 @@ use crate::sampler::Session;
 use crate::sampler::log::Action;
 
 use super::State;
-use super::spawned::{Crown, Ground, Seat, need, polar, wedges};
+use super::spawned::{Crown, Seat};
 use super::theme::*;
 
 const SLOTS: usize = 48;
@@ -59,7 +59,7 @@ impl Field {
             w,
             h,
             c: [w * 0.5, h * 0.5],
-            r: (h * 0.155).min(w * 0.1).clamp(70.0, 150.0),
+            r: (h * 0.175).min(w * 0.115).clamp(66.0, 160.0),
         }
     }
     fn compact(&self) -> bool {
@@ -76,18 +76,12 @@ impl Field {
         self.c
     }
     fn agent_r(&self) -> f32 {
-        if self.compact() { 14.0 } else { 20.0 }
-    }
-    /// How far `n` agents stand from the centre, with room for their names.
-    fn agents(&self, n: usize) -> f32 {
-        let near = self.r * 0.86 + self.agent_r() * 2.0 + 18.0;
-        let room = n as f32 * (self.agent_r() * 2.0 + 60.0) / TAU;
-        near.max(room.min(self.h * 0.3))
+        if self.compact() { 12.0 } else { 17.0 }
     }
     /// Action node radius on the inner ring.
     fn node(&self, count: usize) -> f32 {
         let r = self.ring_r();
-        (r * 0.061)
+        (r * 0.075)
             .min(0.36 * TAU * r * 0.77 / count.max(1) as f32)
             .clamp(3.5, 17.0)
     }
@@ -266,7 +260,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let current_id = current.map(|c| c.id.as_str()).unwrap_or("");
     let sel = ordered.iter().position(|x| x.id == current_id).unwrap_or(0);
     let mut f = Field::new(fw, fh);
-    // Agents stand around the dial, clockwise. The arrows traverse all pages.
+    // Agents stand around the dial. The arrows traverse all pages.
     let capacity = f.capacity();
     let start = sel / capacity * capacity;
     let visible = &ordered[start..total_agents.min(start + capacity)];
@@ -280,53 +274,42 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     motion.begin(s.stirs, s.inspect, t);
     f.c = motion.glide("core", f.c);
     f.r = motion.glide("core-radius", [f.r, 0.0])[0];
-    // Large trees get wide wedges, and the selected agent and working ones get more still.
-    let needs: Vec<f32> = visible
-        .iter()
-        .map(|x| {
-            let favour = if x.id == current_id {
-                1.5
-            } else if x.data.status == "Working" {
-                1.2
-            } else {
-                1.0
-            };
-            favour * need(s.trees.get(&x.id).map_or(&[], Vec::as_slice))
-        })
-        .collect();
-    let root = f.agents(n);
     let ar = f.agent_r();
+    // The layout is settled for the dial at rest, and then everything glides to its place.
+    let still = Field::new(fw, fh);
+    let name_size = if f.compact() { 8.5 } else { 9.5 };
+    let names: Vec<f32> = visible
+        .iter()
+        .map(|x| (project_name(x).chars().count() as f32 * name_size * 0.76 + 3.0).min(118.0))
+        .collect();
+    let ids: Vec<&str> = visible.iter().map(|x| x.id.as_str()).collect();
+    let mut garden = std::mem::take(&mut motion.garden);
+    garden.plan([fw, fh], still.r, ar, &ids, &names);
     let seats: Vec<Seat> = visible
         .iter()
-        .zip(wedges([fw, fh], root, &needs))
-        .map(|(x, [bearing, half])| {
-            let place = motion.glide(&format!("agent-{}", x.id), [bearing, root]);
-            Seat {
-                session: x,
-                center: f.c,
-                place,
-                node: polar(f.c, place),
-                edge: ar + 10.0,
-                ground: Ground {
-                    center: [fw * 0.5, fh * 0.5],
-                    size: [fw, fh],
-                    bearing,
-                    half,
-                    first: root + ar + if f.compact() { 34.0 } else { 46.0 },
-                },
-                working: x.data.status == "Working",
-            }
+        .enumerate()
+        .map(|(index, x)| Seat {
+            session: x,
+            index,
+            node: motion.glide(&format!("agent-{}", x.id), garden.hubs[index].at),
+            r: ar,
+            working: x.data.status == "Working",
         })
         .collect();
     let places: Vec<[f32; 2]> = seats.iter().map(|seat| seat.node).collect();
     let mut crown = Crown::default();
-    for (x, seat) in visible.iter().zip(&seats) {
-        // Working agents draw light from the dial.
-        if seat.working || x.id == current_id {
-            crown.spoke(seat, f.r * 0.52);
-        }
-        crown.grow(s, seat, &mut motion);
+    for seat in &seats {
+        crown.grow(s, &mut garden, seat, &mut motion);
     }
+    let rims: Vec<[f32; 2]> = garden
+        .hubs
+        .iter()
+        .zip(visible)
+        .map(|(h, x)| motion.glide(&format!("rim-{}", x.id), [h.bearing, h.half]))
+        .collect();
+    let labels: Vec<[f32; 4]> = garden.hubs.iter().map(|h| h.name).collect();
+    let hubs: Vec<[f32; 2]> = garden.hubs.iter().map(|h| h.at).collect();
+    motion.garden = garden;
     motion.end();
     drop(motion);
     let recent: Vec<&Action> = current
@@ -374,6 +357,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         s = s.fill(circle(rx, ry, rr * 0.50, 96), Color::srgba(0x100e1048));
         s = s.stroke(ring(rx, ry, rr * 0.50, 112), 0.85, line);
         s = s.stroke(ring(rx, ry, rr * 0.44, 112), 0.85, Color::srgba(0xffb24842));
+        // The rim: one part for each agent, lit while it works.
+        for (j, [bearing, half]) in rims.iter().enumerate() {
+            let (working, selected) = agents[j];
+            let half = (half - 0.022).max(0.02);
+            let path = |r: f32| arc(rx, ry, r, bearing - half, bearing + half, 48);
+            let tint = match (flags[j], selected, working) {
+                (Some(true), ..) => danger(),
+                (_, true, _) => Color::srgb(0xffecc4),
+                (_, _, true) => Color::srgb(0xf7b51e),
+                _ => Color::srgb(0x6a5138),
+            };
+            if selected || working {
+                s = s.stroke(path(rr), 15.0, Color { a: 0.16, ..tint });
+            }
+            s = s.stroke(path(rr), 6.0, tint);
+        }
         let ar = f.agent_r();
         for (j, (_, selected)) in agents.iter().enumerate() {
             let [x, y] = at[j];
@@ -458,8 +457,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         glows = glows.child(bloom(
             cx - rr * 0.54,
             cy - rr * 0.53,
-            rr * 0.94,
-            Color::srgba(0xffb43582),
+            rr * 0.8,
+            Color::srgba(0xffb43548),
         ));
     }
     for (i, (lit, selected)) in agents_glow.iter().enumerate() {
@@ -582,28 +581,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .absolute(px - ar, py - ar)
                 .size(ar * 2.0, ar * 2.0)
                 .radius(ar)
-                .gradient(
-                    if selected {
-                        Color::srgb(0xffefba)
-                    } else if lit {
-                        Color::srgba(0xca7526e0)
-                    } else {
-                        Color::srgba(0x663d2260)
-                    },
-                    if selected {
-                        Color::srgb(0xe4962d)
-                    } else if lit {
-                        Color::srgba(0x7d390ac0)
-                    } else {
-                        Color::srgba(0x28191770)
-                    },
-                )
+                .fill(Color::srgb(match (selected, lit) {
+                    (true, _) => 0xfff1d6,
+                    (_, true) => 0xf7b51e,
+                    _ => 0x18100b,
+                }))
                 .border(
-                    1.1,
+                    1.3,
                     if lit {
-                        cream()
+                        Color::srgb(0xffecc4)
                     } else {
-                        Color::srgba(0xffe4bccc)
+                        Color::srgba(0xe2c094c0)
                     },
                 )
                 .scale(if selected { 1.08 } else { 1.0 })
@@ -613,12 +601,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .cursor(Cursor::Pointer)
                 .child(
                     text(agent_mark(&x.agent))
-                        .font(sans(ar * 0.7, 500.0))
-                        .color(if selected {
-                            Color::srgb(0x452604)
-                        } else {
-                            cream()
-                        }),
+                        .font(mono_font(ar * 0.68))
+                        .color(if lit { Color::srgb(0x2a1a0c) } else { cream() }),
                 )
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     tx.blur();
@@ -628,34 +612,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.select(id.clone());
                 }),
         );
-        // Its name keeps clear of the spine: beside an agent whose spine runs up or down, and
-        // otherwise above or below, on the side nearer the middle.
-        let (sin, cos) = seats[j].place[0].sin_cos();
-        let lw = if f.compact() { 78.0 } else { 104.0 };
-        let side = if cos >= 0.0 {
+        // Its name moves with it.
+        let [left, top, lw, _] = labels[j];
+        let (left, top) = (left + px - hubs[j][0], top + py - hubs[j][1]);
+        let align = if left > px {
             rune::Align::Start
-        } else {
+        } else if left + lw < px {
             rune::Align::End
-        };
-        let lines = if s.alerts.contains_key(&x.id) {
-            25.0
         } else {
-            12.0
-        };
-        let level = if sin > 0.05 {
-            py - ar - 9.0 - lines
-        } else {
-            py + ar + 9.0
-        };
-        let near = |gap: f32| {
-            if cos >= 0.0 { px + gap } else { px - gap - lw }
-        };
-        let (left, top, align) = if cos.abs() < 0.45 {
-            (near(ar + 11.0), py - lines * 0.5, side)
-        } else if sin.abs() > 0.35 {
-            (near(-ar), level, side)
-        } else {
-            (px - lw * 0.5, level, rune::Align::Center)
+            rune::Align::Center
         };
         let (name_c, words) = match s.alerts.get(&x.id) {
             Some(true) => (danger(), "FAILED".to_string()),
@@ -675,7 +640,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .on_press(move |s: &mut State| s.select(owner.clone()))
                 .child(
                     text(project.to_uppercase())
-                        .font(micro(if f.compact() { 8.5 } else { 9.5 }))
+                        .font(micro(name_size))
                         .color(name_c)
                         .align(align)
                         .truncate()
@@ -694,6 +659,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     if let Some(c) = current {
+        // Text in the core grows with the dial.
+        let big = (rr / 150.0).clamp(1.0, 1.55);
         // The selected agent's actions: hover to read, press to open in the inspector.
         let nr = f.node(count);
         for (i, a) in recent.iter().enumerate() {
@@ -772,29 +739,29 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .help("Open tasks and subagents")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .absolute(rx - rr * 0.5, ry - 28.0)
+                .absolute(rx - rr * 0.5, ry - 28.0 * big)
                 .w(rr)
                 .items_center()
                 .gap(4.0)
                 .child(
                     text(project_name(c).to_uppercase())
-                        .font(micro(if rr < 150.0 { 9.0 } else { 11.0 }))
+                        .font(micro(if rr < 150.0 { 9.0 } else { 10.0 * big }))
                         .color(cream())
                         .truncate()
                         .max_w(rr * 0.94),
                 )
                 .child(micro_text(
                     c.data.status.to_uppercase(),
-                    8.5,
+                    8.5 * big,
                     state_color(&c.data.status),
                 ))
                 .child(
                     text(usage(s, c).0)
-                        .font(mono_font(9.0))
+                        .font(mono_font(9.0 * big))
                         .color(ink())
                         .hidden(rr < 80.0),
                 )
-                .child(micro_text(task_label, 8.0, subtle()))
+                .child(micro_text(task_label, 8.0 * big, subtle()))
                 .on_press(|s: &mut State| {
                     s.inspect = true;
                     s.detail = super::Detail::Tasks;

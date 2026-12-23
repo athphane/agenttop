@@ -4,7 +4,7 @@ Agenttop is a desktop monitor for local AI coding agents on Linux, Windows and m
 
 [Build and install](#build-and-test) · [Session monitor](#using-the-window) · [Activity and files](#activity-and-files)
 
-![Archive showing six sessions as a skill tree, with subagents and processes branching out of every agent](docs/screenshots/orbit.png)
+![Archive showing six sessions around a divided ring, with branches of icons for the subagents and processes of every agent](docs/screenshots/orbit.png)
 
 *All screenshots show the desktop app running with sample data (`agenttop --snap out.png --scene demo` in a debug build).*
 
@@ -12,7 +12,7 @@ Agenttop is a desktop monitor for local AI coding agents on Linux, Windows and m
 
 **Archive** opens first. Agents stand around the dial. Use the arrows to move through all sessions, including those beyond the current group of eight or twelve. The ring shows up to 48 actions clockwise from twelve, newest first. Click an action to open the corresponding command or file.
 
-Each agent grows a skill tree of everything it has spawned. Hexagons are subagents, circles are processes, and an icon shows what each one does. Subprocesses continue outward from their parent. Working subagents and processes that use at least 1% of a core light up, and light moves outward along their branches; the trees of agents that are not working are dimmed. Hover any node for its name, status, CPU and memory. Repeats of one tool share a node, and helpers are named after the tool they run rather than `node` or `cmd`. Larger trees get wider wedges, and the selected and working agents get more room; whatever still does not fit is counted at the end of the spine. Click a node to open its agent's full tree, or a linked subagent to select it.
+Every agent has its own part of the ring, lit while it works, and a cluster of branches that grows from it. Solid discs are subagents, rings are processes, and an icon shows what each one does. Subprocesses branch from the process that started them. Working subagents and processes that use at least 1% of a core light up, and light moves outward along the lines to them. Subagents and busy processes always come first; each agent shows a few idle helpers and counts the rest in one disc. Nodes keep their places while others come and go. Hover any disc for its name, the processes above it, its status, CPU and memory. Repeats of one tool share a disc, and helpers are named after the tool they run rather than `node` or `cmd`. Click a disc to open its agent's full tree, or a linked subagent to select it.
 
 An agent that stops working keeps a bright ring, marked **Finished** or **Failed**, until you open it. The badge beside the agent count opens the next one, failures first.
 

@@ -97,6 +97,8 @@ pub struct State {
     /// Counts the times agents and branches have had to make room, and how far that has got.
     pub stirs: u64,
     stir: Stir,
+    /// Whether the user caused the stir.
+    moved: bool,
     pub motion: std::cell::RefCell<spawned::Motion>,
     /// Whether the inspector was open at the last poll.
     inspected: bool,
@@ -128,8 +130,9 @@ impl State {
         }
     }
 
-    fn stir(&mut self) {
+    fn stir(&mut self, moved: bool) {
         self.stirs += 1;
+        self.moved = moved;
         self.stir = Stir::Pending;
     }
 
@@ -199,6 +202,7 @@ impl State {
             sprouts: Default::default(),
             stirs: 0,
             stir: Stir::Done,
+            moved: false,
             motion: Default::default(),
             inspected: false,
             alerts: Default::default(),
@@ -258,7 +262,7 @@ impl State {
         if before.0 != self.order || before.1 != after {
             let old: std::collections::HashSet<String> = before.1.into_iter().collect();
             self.sprouts = after.into_iter().filter(|k| !old.contains(k)).collect();
-            self.stir();
+            self.stir(false);
         }
     }
 
@@ -369,7 +373,7 @@ impl State {
         if self.orbit() && self.selected_session().is_some_and(|x| x.id != key) {
             // A change of selection must not grow the same branches twice.
             self.sprouts.clear();
-            self.stir();
+            self.stir(true);
         }
         self.alerts.remove(&key);
         self.selection = key;
@@ -589,7 +593,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut wake: f64 = 1.0;
     if s.inspected != s.inspect {
         s.inspected = s.inspect;
-        s.stir();
+        s.stir(true);
     }
     match s.stir {
         Stir::Pending => s.stir = Stir::Since(clock),
@@ -601,8 +605,10 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         _ => {}
     }
     if s.orbit() && s.stir != Stir::Done {
+        // A process that comes or goes moves little, and does so often.
+        let rate = if s.moved { 60.0 } else { 30.0 };
         changed = true;
-        wake = 1.0 / 60.0;
+        wake = 1.0 / rate;
     }
     // Light moves along busy branches by repainting one small canvas, not the view.
     if s.orbit() && !s.paused && s.flowing.get() {

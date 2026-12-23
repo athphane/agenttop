@@ -1,9 +1,9 @@
-//! What agents have spawned, drawn like a skill tree: icons on branches, with words on hover.
+//! What agents have spawned: branches of icons that grow from the dial, one cluster per agent.
 
 use std::collections::{HashMap, HashSet};
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use rune::{Color, Cursor, El, LineCap, Shape, canvas_with, canvas_with_live, el, text};
+use rune::{Color, Cursor, El, Shape, canvas_with, canvas_with_live, el, text};
 
 use super::{Detail, State, theme::*};
 use crate::sampler::{Frame, Host, Member, Session, is_launcher};
@@ -27,15 +27,8 @@ pub struct Node {
 }
 
 impl Node {
-    /// Whether it or anything beneath it is working.
-    fn busy(&self) -> bool {
-        self.working || self.cpu >= 1.0 || self.kids.iter().any(Node::busy)
-    }
     fn total(&self) -> u64 {
         self.rss + self.kids.iter().map(Node::total).sum::<u64>()
-    }
-    fn count(&self) -> usize {
-        1 + self.kids.iter().map(Node::count).sum::<usize>()
     }
     /// Takes in another process that is the same tool.
     fn absorb(&mut self, other: Node) {
@@ -196,280 +189,580 @@ pub fn keys(order: &[String], trees: &HashMap<String, Vec<Node>>) -> Vec<String>
     out
 }
 
-/// The wedge of the window that one agent's tree may fill.
-#[derive(Clone, Copy, Debug)]
-pub struct Ground {
-    /// The dial's centre, and the size of the window around it.
-    pub center: [f32; 2],
-    pub size: [f32; 2],
-    /// The direction the tree grows in, and the clear angle on each side of it.
+// Distances at scale 1.
+/// Between neighbours on a branch.
+const STEP: f32 = 46.0;
+/// Radius of a node.
+const NODE: f32 = 11.0;
+/// Nodes in one straight run before a branch must fork.
+const RUN: usize = 4;
+/// Idle processes drawn for each agent. Work and subagents may take more.
+const IDLE: usize = 3;
+
+type Point = [f32; 2];
+
+fn dist(a: Point, b: Point) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn mix(a: Point, b: Point, t: f32) -> Point {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+fn add_to(p: Point, dir: Point, len: f32) -> Point {
+    [p[0] + dir[0] * len, p[1] + dir[1] * len]
+}
+
+/// The unit vector from `a` to `b`.
+fn toward(a: Point, b: Point) -> Point {
+    let d = dist(a, b).max(0.001);
+    [(b[0] - a[0]) / d, (b[1] - a[1]) / d]
+}
+
+fn turned([x, y]: Point, angle: f32) -> Point {
+    let (sin, cos) = angle.sin_cos();
+    [x * cos - y * sin, x * sin + y * cos]
+}
+
+/// How far `p` is from the line between `a` and `b`.
+fn apart(p: Point, a: Point, b: Point) -> f32 {
+    let along = [b[0] - a[0], b[1] - a[1]];
+    let len = (along[0] * along[0] + along[1] * along[1]).max(0.001);
+    let t = ((p[0] - a[0]) * along[0] + (p[1] - a[1]) * along[1]) / len;
+    dist(p, mix(a, b, t.clamp(0.0, 1.0)))
+}
+
+fn crosses(a: [Point; 2], b: [Point; 2]) -> bool {
+    let side = |p: Point, q: Point, r: Point| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]) > 0.0
+    };
+    side(a[0], a[1], b[0]) != side(a[0], a[1], b[1])
+        && side(b[0], b[1], a[0]) != side(b[0], b[1], a[1])
+}
+
+/// A number from 0 to 1 that is always the same for one key.
+fn chance(key: &str, salt: u32) -> f32 {
+    let mut h = 0x811c_9dc5_u32 ^ salt.wrapping_mul(0x9e37_79b9);
+    for b in key.bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    h ^= h >> 15;
+    (h.wrapping_mul(0x2c1b_3c6d) >> 8) as f32 / (1 << 24) as f32
+}
+
+/// Where an agent stands.
+#[derive(Clone, Debug)]
+pub struct Hub {
+    pub at: Point,
+    /// Its bearing on the dial, and the half angle of its part of the rim.
     pub bearing: f32,
     pub half: f32,
-    /// Distance from the centre to the first ring of branches.
-    pub first: f32,
+    /// Where its line leaves the rim, and where that line bends.
+    root: Point,
+    bend: Point,
+    /// The direction in which its branches grow.
+    out: Point,
+    /// Left, top, width and height of its name.
+    pub name: [f32; 4],
 }
 
-// Distances at scale 1.
-/// Between neighbours on a ring.
-const STEP: f32 = 42.0;
-/// Between rings.
-const TIER: f32 = 43.0;
-/// Radius of a node.
-const NODE: f32 = 13.0;
-/// Trees grow to fill a roomy window, and shrink before they leave anything out.
-const SCALES: [f32; 7] = [1.35, 1.25, 1.1, 1.0, 0.9, 0.8, 0.7];
-
-pub fn polar(center: [f32; 2], [angle, radius]: [f32; 2]) -> [f32; 2] {
-    [
-        center[0] + radius * angle.cos(),
-        center[1] + radius * angle.sin(),
-    ]
+/// A place on a branch.
+#[derive(Clone, Debug)]
+struct Twig {
+    at: Point,
+    /// Where the line that leads to it bends.
+    bend: Point,
+    /// The key of the node before it, or nothing for the agent.
+    from: Option<String>,
+    r: f32,
+    /// Places in line since the last fork, and all places from the agent.
+    run: usize,
+    depth: usize,
+    /// The order in which places were taken.
+    turn: usize,
 }
 
-/// A place in a tree: the ring, counted from the first, and signed steps along it from the spine.
-type Cell = [i32; 2];
-
-impl Ground {
-    /// A ring's distance from the centre. Larger nodes start further out, clear of the agent.
-    fn radius(&self, ring: i32, k: f32) -> f32 {
-        self.first + (ring as f32 * k + (k - 1.0).max(0.0)) * TIER
-    }
-    /// Bearing and distance from the centre.
-    fn at(&self, [ring, step]: Cell, k: f32) -> [f32; 2] {
-        let radius = self.radius(ring, k);
-        [self.bearing + step as f32 * STEP * k / radius, radius]
-    }
-    fn holds(&self, cell: Cell, k: f32) -> bool {
-        let at = self.at(cell, k);
-        let edge = NODE * k + 4.0;
-        let p = polar(self.center, at);
-        (at[0] - self.bearing).abs() + (NODE * k + 5.0) / at[1] <= self.half
-            && (0..2).all(|i| p[i] >= edge && p[i] <= self.size[i] - edge)
-    }
+/// The layout around the dial. Nodes look for a free place next to the one before them, and then
+/// keep it: a command that comes and goes moves nothing else.
+#[derive(Default)]
+pub struct Garden {
+    size: [f32; 2],
+    dial: f32,
+    ids: Vec<String>,
+    pub hubs: Vec<Hub>,
+    twigs: Vec<HashMap<String, Twig>>,
+    turns: usize,
+    k: f32,
+    /// How much longer lines are when there is room.
+    reach: f32,
 }
 
-/// Divides the circle between agents by the room each needs: a bearing and half its wedge. A wedge
-/// towards a far edge of the window has more room, so it can be narrower, but none is narrower
-/// than an agent and its name.
-pub fn wedges([w, h]: [f32; 2], inner: f32, needs: &[f32]) -> Vec<[f32; 2]> {
-    const PARTS: usize = 720;
-    let step = TAU / PARTS as f32;
-    let room: Vec<f32> = (0..PARTS)
-        .map(|i| {
-            let (sin, cos) = (i as f32 * step).sin_cos();
-            let reach = (w * 0.5 / cos.abs().max(1e-3)).min(h * 0.5 / sin.abs().max(1e-3));
-            (reach * reach - inner * inner).max(0.0)
-        })
-        .collect();
-    let mean = room.iter().sum::<f32>() / PARTS as f32;
-    let room: Vec<f32> = room
-        .iter()
-        .map(|r| (r / mean.max(1.0)).min(1.8) + 0.8)
-        .collect();
-    let divide = |start: usize, needs: &[f32]| -> Vec<[f32; 2]> {
-        let each = room.iter().sum::<f32>() / needs.iter().sum::<f32>().max(1.0);
-        let (mut i, mut spent, mut due) = (0, 0.0, 0.0);
-        needs
-            .iter()
-            .map(|need| {
-                let from = i;
-                due += need * each;
-                while i < PARTS && spent < due - 0.01 {
-                    spent += room[(start + i) % PARTS];
-                    i += 1;
-                }
-                let half = (i - from) as f32 * step * 0.5;
-                [(start + from) as f32 * step + half, half]
-            })
-            .collect()
-    };
-    // Turn until the first agent faces right.
-    let least = (TAU / needs.len().max(1) as f32 * 0.85).min(0.55) * 0.5;
-    let mut needs = needs.to_vec();
-    let mut start = 0;
-    for _ in 0..12 {
-        let parts = divide(start, &needs);
-        let Some([_, half]) = parts.first() else {
-            break;
+impl Garden {
+    /// Sets out the agents again if the window or the list of agents has changed. `names` are the
+    /// widths of their names.
+    pub fn plan(&mut self, size: [f32; 2], dial: f32, ar: f32, ids: &[&str], names: &[f32]) {
+        if self.size == size && self.dial == dial && self.ids.iter().eq(ids) {
+            return;
+        }
+        let n = ids.len();
+        let [w, h] = size;
+        let c = [w * 0.5, h * 0.5];
+        let k = (w / 1300.0).min(h / 660.0).clamp(0.72, 1.3);
+        *self = Garden {
+            size,
+            dial,
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            hubs: Vec::with_capacity(n),
+            twigs: vec![HashMap::new(); n],
+            turns: 0,
+            k,
+            reach: (w * h / (n + 2) as f32 / 64000.0).sqrt().clamp(1.0, 1.4),
         };
-        start = PARTS - (half / step) as usize;
-        for (need, [_, half]) in needs.iter_mut().zip(&parts) {
-            if *half < least {
-                *need *= least / half.max(0.02);
+        // Agents stand on an oval that follows the window's shape, near and far by turns.
+        let near = dial + ar + 30.0 * k;
+        let tall = (near + 8.0 * k).min(h * 0.5 - ar - 26.0);
+        let wide = (tall + (w - h).max(0.0) * 0.12)
+            .min(w * 0.5 - ar - 60.0)
+            .max(near);
+        for (i, id) in ids.iter().enumerate() {
+            let even = -FRAC_PI_2 + TAU * (i as f32 + 0.5) / n.max(1) as f32;
+            let a = even + (chance(id, 1) - 0.5) * 0.34 / (n as f32 / 4.0).max(1.0);
+            let far = if i % 2 == 0 { 0.0 } else { 36.0 * k } + chance(id, 2) * 10.0 * k;
+            let at = [
+                c[0] + a.cos() * (wide + far),
+                (c[1] + a.sin() * (tall + far * 0.6)).clamp(ar + 22.0, h - ar - 22.0),
+            ];
+            let out = toward(c, at);
+            // The line leaves the rim straight and bends towards the agent.
+            let lean = if chance(id, 3) < 0.5 { -0.11 } else { 0.11 };
+            let from = turned(out, lean);
+            let gap = (dist(c, at) - ar - dial).max(0.0);
+            self.hubs.push(Hub {
+                at,
+                bearing: out[1].atan2(out[0]),
+                half: PI / n.max(1) as f32,
+                root: [c[0] + from[0] * (dial + 9.0), c[1] + from[1] * (dial + 9.0)],
+                bend: [
+                    c[0] + from[0] * (dial + 9.0 + gap * 0.78),
+                    c[1] + from[1] * (dial + 9.0 + gap * 0.78),
+                ],
+                out,
+                name: [0.0; 4],
+            });
+        }
+        // Each part of the rim ends halfway to the neighbours'.
+        let bearings: Vec<f32> = self.hubs.iter().map(|h| h.bearing).collect();
+        for i in 0..n {
+            if n > 1 {
+                let gap = |a: f32, b: f32| (b - a).rem_euclid(TAU);
+                let before = gap(bearings[(i + n - 1) % n], bearings[i]) * 0.5;
+                let after = gap(bearings[i], bearings[(i + 1) % n]) * 0.5;
+                self.hubs[i].half = (before + after) * 0.5;
+                self.hubs[i].bearing += (after - before) * 0.5;
             }
         }
+        // Names take the first free side.
+        for i in 0..n {
+            let ([x, y], out, wide) = (self.hubs[i].at, self.hubs[i].out, names[i]);
+            let side = |right: bool| {
+                let left = if right {
+                    x + ar + 11.0
+                } else {
+                    x - ar - 11.0 - wide
+                };
+                [left, y - 7.0, wide, 14.0]
+            };
+            let level = |below: bool| {
+                let top = if below { y + ar + 10.0 } else { y - ar - 24.0 };
+                [x - wide * 0.5, top, wide, 14.0]
+            };
+            let mut sides = [
+                side(out[0] >= 0.0),
+                side(out[0] < 0.0),
+                level(out[1] >= 0.0),
+                level(out[1] < 0.0),
+            ];
+            if out[1].abs() < 0.75 {
+                sides.rotate_left(2);
+            }
+            let free = |r: &[f32; 4]| {
+                r[0] >= 2.0
+                    && r[0] + r[2] <= w - 2.0
+                    && r[1] >= 2.0
+                    && r[1] + r[3] <= h - 2.0
+                    && within(*r, c) > dial + 10.0
+                    && self.hubs.iter().enumerate().all(|(j, o)| {
+                        (j == i || within(*r, o.at) > ar + 9.0)
+                            && clear(*r, o.root, o.bend)
+                            && clear(*r, o.bend, o.at)
+                            && (o.name[2] == 0.0
+                                || (o.name[0] + o.name[2] + 6.0 < r[0])
+                                || (r[0] + r[2] + 6.0 < o.name[0])
+                                || (o.name[1] + 18.0 < r[1])
+                                || (r[1] + 18.0 < o.name[1]))
+                    })
+            };
+            self.hubs[i].name = *sides.iter().find(|r| free(r)).unwrap_or(&sides[0]);
+        }
     }
-    divide(start, &needs)
-        .into_iter()
-        .map(|[at, half]| [at - TAU, half.min(0.9)])
-        .collect()
+
+    /// Gives every node of agent `i` a place, as far as there is room. `wanted` holds the key of
+    /// each node, the key of the process that started it, and whether it is a subagent. Returns
+    /// the keys that found none.
+    fn settle(
+        &mut self,
+        i: usize,
+        ar: f32,
+        wanted: &[(String, Option<String>, bool)],
+    ) -> Vec<String> {
+        let keep: HashSet<&String> = wanted.iter().map(|w| &w.0).collect();
+        self.twigs[i].retain(|key, _| keep.contains(key));
+        // Nodes whose neighbour has gone look for a new place.
+        loop {
+            let gone: Vec<String> = self.twigs[i]
+                .iter()
+                .filter(|(_, t)| {
+                    t.from
+                        .as_ref()
+                        .is_some_and(|f| !self.twigs[i].contains_key(f))
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            if gone.is_empty() {
+                break;
+            }
+            for key in gone {
+                self.twigs[i].remove(&key);
+            }
+        }
+        let mut left = Vec::new();
+        let kind = |key: &String| wanted.iter().any(|w| &w.0 == key && w.2);
+        for (key, parent, agent) in wanted {
+            if self.twigs[i].contains_key(key) {
+                continue;
+            }
+            let twigs = &self.twigs[i];
+            let mut spots: Vec<Option<String>> = Vec::new();
+            if let Some(parent) = parent {
+                if !twigs.contains_key(parent) {
+                    left.push(key.clone());
+                    continue;
+                }
+                spots.push(Some(parent.clone()));
+            } else {
+                // A branch of its own for each kind first, then on from the ends of branches,
+                // with a fork here and there.
+                let arms = twigs.values().filter(|t| t.from.is_none()).count();
+                let kids = |k: &String| {
+                    let of = |t: &&Twig| t.from.as_ref() == Some(k);
+                    twigs.values().filter(of).count()
+                };
+                let mut same: Vec<(&String, &Twig)> = twigs
+                    .iter()
+                    .filter(|(k, _)| kind(k) == *agent && !k.ends_with("#more"))
+                    .collect();
+                same.sort_by_key(|(_, t)| (t.depth, t.turn));
+                let ends = same.iter().filter(|(k, t)| kids(k) == 0 && t.run < RUN);
+                let forks = same.iter().filter(|(k, t)| kids(k) == 1 && t.depth < 2);
+                if same.is_empty() || (arms < 3 && same.len() >= 3 && chance(key, 7) < 0.3) {
+                    spots.push(None);
+                }
+                if chance(key, 7) > 0.6 {
+                    spots.extend(forks.map(|(k, _)| Some(k.to_string())));
+                    spots.extend(ends.map(|(k, _)| Some(k.to_string())));
+                } else {
+                    spots.extend(ends.map(|(k, _)| Some(k.to_string())));
+                    spots.extend(forks.map(|(k, _)| Some(k.to_string())));
+                }
+                // Any place will do when nothing else is free.
+                spots.push(None);
+                let mut rest: Vec<(&String, &Twig)> = twigs.iter().collect();
+                rest.sort_by_key(|(_, t)| t.turn);
+                spots.extend(rest.into_iter().map(|(k, _)| Some(k.clone())));
+            }
+            match spots
+                .into_iter()
+                .find_map(|from| self.free(i, ar, key, from))
+            {
+                Some(twig) => {
+                    self.turns += 1;
+                    self.twigs[i].insert(key.clone(), twig);
+                }
+                None => left.push(key.clone()),
+            }
+        }
+        left
+    }
+
+    /// The best free place next to `from`.
+    fn free(&self, i: usize, ar: f32, key: &str, from: Option<String>) -> Option<Twig> {
+        let hub = &self.hubs[i];
+        let k = self.k;
+        let before = from.as_ref().map(|f| &self.twigs[i][f]);
+        let (p, ahead, depth, run, own) = match before {
+            Some(t) => (t.at, toward(t.bend, t.at), t.depth + 1, t.run + 1, t.r),
+            None => (hub.at, hub.out, 0, 1, ar),
+        };
+        let r = NODE * k * if depth == 0 { 1.1 } else { 0.88 };
+        let forks = self.twigs[i].values().filter(|t| t.from == from).count();
+        // Branches fan out from an agent, and sway from node to node.
+        let sway = 0.1 + 0.5 * chance(key, 4);
+        let sign = if chance(key, 5) < 0.5 { -1.0 } else { 1.0 };
+        let want = match (&from, forks) {
+            (None, 0) => sign * (0.72 + 0.35 * chance(key, 6)),
+            (None, 1) => {
+                let other = self.twigs[i].values().find(|t| t.from.is_none());
+                let d = other.map_or([0.0; 2], |t| toward(hub.at, t.at));
+                let cross = hub.out[0] * d[1] - hub.out[1] * d[0];
+                -cross.signum() * (0.62 + 0.45 * chance(key, 6))
+            }
+            (None, _) => 0.0,
+            _ => sign * sway * (1.0 + forks as f32),
+        };
+        let mut best: Option<(f32, Twig)> = None;
+        // Lines run straight, at one of eight angles that the whole window shares, and turn by an
+        // eighth just before they arrive.
+        let eighth = PI / 4.0;
+        let bends = if chance(key, 8) < 0.5 {
+            [1.0, 0.0, -1.0]
+        } else {
+            [-1.0, 0.0, 1.0]
+        };
+        for stretch in [1.0, 1.25, 0.82, 0.68] {
+            let len = STEP * k * self.reach * stretch + if from.is_none() { ar + 4.0 } else { 0.0 };
+            let run_out = (len - own - r).max(4.0);
+            for (e, (turn, bias)) in
+                (0..8).flat_map(|e| bends.into_iter().zip([0.0, 0.12, 0.2]).map(move |b| (e, b)))
+            {
+                let first = turned([1.0, 0.0], e as f32 * eighth);
+                let last = turned(first, turn * eighth);
+                let bend = add_to(p, first, own + run_out * 0.77);
+                let at = add_to(bend, last, run_out * 0.31 + r);
+                let angle = |d: Point| {
+                    (ahead[0] * d[1] - ahead[1] * d[0]).atan2(ahead[0] * d[0] + ahead[1] * d[1])
+                };
+                let dir = toward(p, at);
+                let back = (1.0 - (dir[0] * hub.out[0] + dir[1] * hub.out[1])) * 0.55;
+                // Lines pass through nodes without a kink where they can.
+                let kink = if from.is_some() {
+                    angle(first).abs() * 0.3
+                } else {
+                    0.0
+                };
+                let cost = (angle(dir) - want).abs()
+                    + back
+                    + kink
+                    + bias
+                    + (stretch - 1.0f32).abs() * 1.2
+                    + self.trespass(i, at);
+                if best.as_ref().is_some_and(|(least, _)| *least <= cost)
+                    || !self.open(ar, p, bend, at, r)
+                {
+                    continue;
+                }
+                let twig = Twig {
+                    at,
+                    bend,
+                    from: from.clone(),
+                    r,
+                    run: if forks == 0 { run } else { 1 },
+                    depth,
+                    turn: self.turns,
+                };
+                best = Some((cost, twig));
+            }
+        }
+        best.map(|(_, twig)| twig)
+    }
+
+    /// How far a place intrudes on other agents.
+    fn trespass(&self, i: usize, at: Point) -> f32 {
+        let own = dist(at, self.hubs[i].at);
+        let others = |j: &usize| *j != i;
+        let hubs = (0..self.hubs.len()).filter(others);
+        let closer = hubs
+            .map(|j| (own + 30.0 - dist(at, self.hubs[j].at)).max(0.0) / 45.0)
+            .sum::<f32>();
+        let nodes = (0..self.hubs.len()).filter(others);
+        let crowd = nodes
+            .flat_map(|j| self.twigs[j].values())
+            .map(|t| (62.0 * self.k - dist(at, t.at)).max(0.0) / 30.0)
+            .sum::<f32>();
+        closer.min(3.0) + crowd
+    }
+
+    /// Whether a node of radius `r` fits at `at`, with a line to it from `p`.
+    fn open(&self, ar: f32, p: Point, bend: Point, at: Point, r: f32) -> bool {
+        let [w, h] = self.size;
+        let edge = r + 7.0;
+        let inside = at[0] > edge && at[1] > edge && at[0] < w - edge && at[1] < h - edge;
+        if !inside || dist(at, [w * 0.5, h * 0.5]) < self.dial + r + 16.0 {
+            return false;
+        }
+        let near = |a: Point, b: Point| dist(a, b) < 0.1;
+        let lines = [[p, bend], [bend, at]];
+        // Discs, each with the reach of what is drawn around it.
+        let hubs = self.hubs.iter().map(|h| (h.at, ar + 9.0));
+        let twigs = || self.twigs.iter().flat_map(HashMap::values);
+        let discs = hubs.chain(twigs().map(|t| (t.at, t.r)));
+        for (o, or) in discs {
+            if dist(o, at) < r + or + 6.0 {
+                return false;
+            }
+            if !near(o, p) && lines.iter().any(|l| apart(o, l[0], l[1]) < or + 5.0) {
+                return false;
+            }
+        }
+        for hub in &self.hubs {
+            if within(hub.name, at) < r + 5.0 || lines.iter().any(|l| !clear(hub.name, l[0], l[1]))
+            {
+                return false;
+            }
+            if !self.passes([hub.root, hub.bend, hub.at], p, &lines, at, r) {
+                return false;
+            }
+        }
+        for (t, start) in self.twigs.iter().zip(&self.hubs).flat_map(|(all, hub)| {
+            all.values().map(move |t| {
+                let from = t.from.as_ref().and_then(|f| all.get(f));
+                (t, from.map_or(hub.at, |f| f.at))
+            })
+        }) {
+            if !self.passes([start, t.bend, t.at], p, &lines, at, r) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a new line from `p` to a node at `at` keeps clear of a line that is there.
+    fn passes(
+        &self,
+        old: [Point; 3],
+        p: Point,
+        lines: &[[Point; 2]; 2],
+        at: Point,
+        r: f32,
+    ) -> bool {
+        let near = |a: Point| dist(a, p) < 0.1;
+        for part in [[old[0], old[1]], [old[1], old[2]]] {
+            if apart(at, part[0], part[1]) < r + 5.0 {
+                return false;
+            }
+            // Lines may share the node that both come from.
+            if near(old[0]) || near(old[2]) {
+                continue;
+            }
+            if lines.iter().any(|l| crosses(*l, part)) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-/// How much room an agent's tree needs, relative to others. It grows in steps, so that a command
-/// that comes and goes does not move every other tree.
-pub fn need(nodes: &[Node]) -> f32 {
-    let count = nodes.iter().map(Node::count).sum::<usize>().min(40);
-    5.0 + (count + 2).next_multiple_of(8) as f32
+/// How far a point is from a rectangle.
+fn within([x, y, w, h]: [f32; 4], p: Point) -> f32 {
+    let dx = (x - p[0]).max(p[0] - x - w).max(0.0);
+    let dy = (y - p[1]).max(p[1] - y - h).max(0.0);
+    dx.hypot(dy)
 }
 
-struct Branch<'a> {
+/// Whether the line between `a` and `b` stays off a rectangle.
+fn clear(r: [f32; 4], a: Point, b: Point) -> bool {
+    steps(12).all(|t| within(r, mix(a, b, t)) > 3.0)
+}
+
+/// Whether a node itself is at work.
+fn own(n: &Node) -> bool {
+    n.working || n.cpu >= 1.0
+}
+
+/// A line along `corners` with rounded turns, as evenly spaced points.
+fn rounded(corners: &[Point], radius: f32) -> Vec<Point> {
+    let mut path = vec![corners[0]];
+    for w in corners.windows(3) {
+        let (before, after) = (dist(w[0], w[1]), dist(w[1], w[2]));
+        let r = radius.min(before * 0.95).min(after * 0.8);
+        if r < 0.5 {
+            continue;
+        }
+        let (a, b) = (mix(w[1], w[0], r / before), mix(w[1], w[2], r / after));
+        path.extend(steps(10).map(|t| mix(mix(a, w[1], t), mix(w[1], b, t), t)));
+    }
+    path.push(corners[corners.len() - 1]);
+    let total: f32 = path.windows(2).map(|w| dist(w[0], w[1])).sum();
+    let count = ((total / 4.0) as usize).max(2);
+    let mut out = Vec::with_capacity(count + 1);
+    let (mut i, mut gone) = (0, 0.0);
+    for t in steps(count) {
+        let want = total * t;
+        while i + 2 < path.len() && gone + dist(path[i], path[i + 1]) < want {
+            gone += dist(path[i], path[i + 1]);
+            i += 1;
+        }
+        let part = dist(path[i], path[i + 1]).max(0.001);
+        out.push(mix(path[i], path[i + 1], ((want - gone) / part).min(1.0)));
+    }
+    out
+}
+
+/// Everything beneath an agent: each process, then its subprocesses.
+fn flatten<'a>(nodes: &'a [Node], above: &str, via: &[&str], out: &mut Vec<Bead<'a>>) {
+    for node in nodes {
+        let key = path(above, node);
+        out.push(Bead {
+            node,
+            key: key.clone(),
+            parent: (!via.is_empty()).then(|| above.to_string()),
+            via: via.iter().map(|name| format!("{name} › ")).collect(),
+        });
+        let via: Vec<&str> = via.iter().copied().chain([node.name.as_str()]).collect();
+        flatten(&node.kids, &key, &via, out);
+    }
+}
+
+struct Bead<'a> {
     node: &'a Node,
     /// Its session and path of names, which outlive changes of order.
     key: String,
-    parent: Option<usize>,
-    cell: Cell,
+    parent: Option<String>,
+    /// The names of the processes above it.
+    via: String,
 }
 
-/// One agent's tree. A spine runs outward, and arcs carry branches from it along each ring.
-struct Plan<'a> {
-    ground: Ground,
-    scale: f32,
-    all: Vec<Branch<'a>>,
-    /// What did not fit.
-    hidden: Vec<&'a Node>,
-    /// The ring on which `hidden` is counted, at the end of the spine.
-    last: i32,
-}
-
-impl<'a> Plan<'a> {
-    fn free(&self, cell: Cell) -> bool {
-        self.ground.holds(cell, self.scale) && !self.all.iter().any(|b| b.cell == cell)
-    }
-    /// Whether an arc from the spine may run past or end at this cell.
-    fn open(&self, [ring, step]: Cell) -> bool {
-        !self.all.iter().any(|b| {
-            b.parent.is_some()
-                && b.cell[0] == ring
-                && b.cell[1].signum() == step.signum()
-                && b.cell[1].abs() <= step.abs()
-        })
-    }
-    /// Whether an arc already runs past this cell.
-    fn passed(&self, [ring, step]: Cell) -> bool {
-        self.all.iter().any(|b| {
-            b.parent.is_none()
-                && b.cell[0] == ring
-                && b.cell[1].signum() == step.signum()
-                && b.cell[1].abs() > step.abs()
-        })
-    }
-    fn add(&mut self, node: &'a Node, key: String, parent: Option<usize>, cell: Cell) {
-        let me = self.all.len();
-        self.all.push(Branch {
-            node,
-            key,
-            parent,
-            cell,
-        });
-        let [ring, step] = cell;
-        let out = step.signum();
-        for kid in &node.kids {
-            // Subprocesses continue outward, past the ends of the arcs.
-            let spots = [
-                [ring + 1, step],
-                [ring + 1, step + out],
-                [ring, step + out],
-                [ring + 1, step + 2 * out],
-            ];
-            match spots
-                .into_iter()
-                .find(|c| self.free(*c) && !self.passed(*c))
-            {
-                Some(cell) => {
-                    let key = path(&self.all[me].key, kid);
-                    self.add(kid, key, Some(me), cell);
-                }
-                None => self.hidden.push(kid),
-            }
+/// Which nodes to draw for an agent with room for `most`: subagents and work with the processes
+/// above it, then a few idle processes.
+fn choose(beads: &[Bead], most: usize) -> Vec<bool> {
+    let mut shown = vec![false; beads.len()];
+    let find = |key: &String| beads.iter().position(|b| &b.key == key);
+    let mut order: Vec<usize> = (0..beads.len()).collect();
+    let rank = |b: &Bead| match b.node {
+        n if n.agent && n.working => 0,
+        n if own(n) => 1,
+        n if n.agent => 2,
+        _ => 3,
+    };
+    order.sort_by_key(|i| rank(&beads[*i]));
+    let mut idle = 0;
+    for i in order {
+        let mut line = vec![i];
+        while let Some(up) = beads[line[line.len() - 1]].parent.as_ref().and_then(find) {
+            line.push(up);
         }
-    }
-    fn lay(
-        id: &str,
-        nodes: &'a [Node],
-        ground: Ground,
-        scale: f32,
-        widest: i32,
-        split: bool,
-    ) -> Plan<'a> {
-        let mut last = 0;
-        while ground.holds([last + 1, 0], scale) {
-            last += 1;
-        }
-        let mut plan = Plan {
-            ground,
-            scale,
-            all: Vec::new(),
-            hidden: Vec::new(),
-            last,
-        };
-        for node in nodes {
-            let sides: &[i32] = match (split, node.agent) {
-                (false, _) => &[-1, 1],
-                (true, true) => &[-1],
-                (true, false) => &[1],
-            };
-            let cell = (0..=last)
-                .flat_map(|ring| (1..=widest).map(move |step| [ring, step]))
-                .flat_map(|[ring, step]| sides.iter().map(move |side| [ring, step * side]))
-                .find(|c| {
-                    // An arc has no gaps.
-                    let before = [c[0], c[1] - c[1].signum()];
-                    plan.free(*c) && plan.open(*c) && (before[1] == 0 || !plan.free(before))
-                });
-            match cell {
-                Some(cell) => plan.add(node, path(id, node), None, cell),
-                None => plan.hidden.push(node),
-            }
-        }
-        plan
-    }
-    /// The largest tree that shows everything, or else the one that shows most.
-    fn new(id: &str, nodes: &'a [Node], ground: Ground) -> Plan<'a> {
-        // Subagents and processes keep to their own sides of the spine where they can.
-        let mixed = nodes.iter().any(|n| n.agent) && nodes.iter().any(|n| !n.agent);
-        let mut best: Option<Plan> = None;
-        for scale in SCALES {
-            if !ground.holds([0, 0], scale) {
+        line.retain(|i| !shown[*i]);
+        let count = shown.iter().filter(|s| **s).count();
+        if rank(&beads[i]) == 3 {
+            if idle >= IDLE || line.is_empty() {
                 continue;
             }
-            // Branches start next to their agent rather than further out at a larger scale.
-            if nodes.len() > 1 && scale > 0.8 && !ground.holds([0, 1], scale) {
-                continue;
-            }
-            // A lone branch carries straight on.
-            if let [only] = nodes {
-                let mut plan = Plan::lay(id, &[], ground, scale, 0, false);
-                plan.add(only, path(id, only), None, [0, 0]);
-                if plan.hidden.is_empty() {
-                    return plan;
-                }
-            }
-            for widest in [2, 3, 12] {
-                for split in [true, false] {
-                    if split && !mixed {
-                        continue;
-                    }
-                    let plan = Plan::lay(id, nodes, ground, scale, widest, split);
-                    if plan.hidden.is_empty() {
-                        return plan;
-                    }
-                    if best.as_ref().is_none_or(|b| plan.all.len() > b.all.len()) {
-                        best = Some(plan);
-                    }
-                }
-            }
+            idle += 1;
         }
-        best.unwrap_or_else(|| Plan::lay(id, nodes, ground, SCALES[SCALES.len() - 1], 12, false))
-    }
-    /// The last ring that the spine reaches.
-    fn end(&self) -> i32 {
-        if self.hidden.is_empty() {
-            let roots = self.all.iter().filter(|b| b.parent.is_none());
-            roots.map(|b| b.cell[0]).max().unwrap_or(0)
-        } else {
-            self.last
+        if count + line.len() <= most {
+            line.into_iter().for_each(|i| shown[i] = true);
         }
     }
+    shown
 }
 
 /// What a node does, which picks its icon.
@@ -602,36 +895,14 @@ impl Glyph {
     }
 }
 
-/// A subagent's outline.
-fn hexagon([x, y]: [f32; 2], r: f32) -> Vec<[f32; 2]> {
-    (0..=6)
-        .map(|i| {
-            let a = PI * (i as f32 / 3.0 + 1.0 / 6.0);
-            [x + r * a.cos(), y + r * a.sin()]
-        })
-        .collect()
+/// Even steps from 0 to 1.
+fn steps(count: usize) -> impl Iterator<Item = f32> {
+    (0..=count).map(move |i| i as f32 / count as f32)
 }
 
-/// A straight wire, cut into even steps.
-fn line(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
-    const STEPS: usize = 12;
-    (0..=STEPS)
-        .map(|i| {
-            let f = i as f32 / STEPS as f32;
-            [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
-        })
-        .collect()
-}
-
-/// The part of a ring between two bearings.
-fn bow(center: [f32; 2], radius: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
-    const STEPS: usize = 12;
-    (0..=STEPS)
-        .map(|i| {
-            let angle = from + (to - from) * i as f32 / STEPS as f32;
-            polar(center, [angle, radius])
-        })
-        .collect()
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// The point a fraction `t` along evenly stepped points.
@@ -650,14 +921,14 @@ fn memory(rss: u64) -> String {
     }
 }
 
-/// How brightly a wire is drawn.
+/// How brightly a line or node is drawn.
 #[derive(Clone, Copy, PartialEq)]
 enum Light {
     /// Belongs to an agent that is not working.
     Dim,
     /// Belongs to a working agent.
     Warm,
-    /// Work is happening at the end of it.
+    /// Leads to work, or is at work.
     Lit,
 }
 
@@ -665,40 +936,38 @@ struct Wire {
     path: Vec<[f32; 2]>,
     grown: f32,
     light: Light,
-    /// Where it lies on the way out from the dial's centre, for light that moves along it.
+    /// Its place along the thread, so that light passes from one line to the next.
     order: f32,
+    /// Whether small beads ride on it.
+    beads: bool,
 }
 
-/// A medallion on a branch.
-struct Medal {
+/// A node on the thread.
+struct Disc {
     at: [f32; 2],
     r: f32,
     light: Light,
-    agent: bool,
-    /// None for the count of what does not fit.
+    /// Subagents are solid and processes are rings.
+    solid: bool,
+    /// Its icon. What stands for others shows their number instead.
     glyph: Option<Glyph>,
     grown: f32,
 }
 
-/// Where one agent sits, and what its wedge holds.
+/// One agent as drawn.
 pub struct Seat<'a> {
     pub session: &'a Session,
-    /// The dial's centre as drawn, which may still be moving.
-    pub center: [f32; 2],
-    /// Bearing and distance from that centre, as drawn.
-    pub place: [f32; 2],
-    pub node: [f32; 2],
-    /// Distance from the node's centre at which its spine starts.
-    pub edge: f32,
-    pub ground: Ground,
+    pub index: usize,
+    pub node: Point,
+    pub r: f32,
     pub working: bool,
 }
 
-/// Every agent's branches, gathered so that one canvas draws them all.
+/// All that agents have spawned, gathered so that one canvas draws it.
 #[derive(Default)]
 pub struct Crown {
     wires: Vec<Wire>,
-    medals: Vec<Medal>,
+    discs: Vec<Disc>,
     glows: Vec<El>,
     /// What can be hovered and pressed.
     spots: Vec<El>,
@@ -707,159 +976,140 @@ pub struct Crown {
 }
 
 impl Crown {
-    fn wire(&mut self, path: Vec<[f32; 2]>, grown: f32, light: Light, order: f32) {
-        self.wires.push(Wire {
-            path,
-            grown,
-            light,
-            order,
-        });
-    }
-
-    /// Adds the wire from the dial's centre to an agent, starting `inner` from the centre.
-    pub fn spoke(&mut self, seat: &Seat, inner: f32) {
-        let [angle, radius] = seat.place;
-        let from = polar(seat.center, [angle, inner]);
-        let to = polar(seat.center, [angle, radius - seat.edge]);
-        let light = if seat.working {
-            self.pings.push((seat.node, seat.edge * 1.5));
-            Light::Lit
-        } else {
-            Light::Dim
-        };
-        self.wire(line(from, to), 1.0, light, 0.0);
-    }
-
-    /// Adds one agent's spine and branches.
-    pub fn grow(&mut self, s: &State, seat: &Seat, motion: &mut Motion) {
-        let x = seat.session;
-        let Some(nodes) = s.trees.get(&x.id).filter(|n| !n.is_empty()) else {
-            return;
-        };
+    /// Adds one agent: its line from the dial, and branches for what it has spawned.
+    pub fn grow(&mut self, s: &State, garden: &mut Garden, seat: &Seat, motion: &mut Motion) {
+        let (x, i, ar) = (seat.session, seat.index, seat.r);
         let base = if seat.working {
             Light::Warm
         } else {
             Light::Dim
         };
         let tone = |busy: bool| if busy { Light::Lit } else { base };
-        let plan = Plan::new(&x.id, nodes, seat.ground);
-        let c = seat.center;
-        let k = motion.glide(&format!("{}#", x.id), [plan.scale, 0.0])[0];
-        let bearing = seat.place[0];
-        let first = motion.glide(&format!("{}#first", x.id), [seat.ground.first, 0.0])[0];
-        let drawn = Ground {
-            first,
-            ..seat.ground
+        let mut beads = Vec::new();
+        if let Some(nodes) = s.trees.get(&x.id) {
+            flatten(nodes, &x.id, &[], &mut beads);
+        }
+        // What the window has room for, shared between the agents.
+        let area = garden.size[0] * garden.size[1] / (garden.k * garden.k);
+        let most = (area / 9000.0) as usize / garden.ids.len().max(1);
+        let mut shown = choose(&beads, most.clamp(3, 14));
+        let rest = format!("{}#more", x.id);
+        let wanted = |shown: &[bool]| {
+            let chosen = beads.iter().zip(shown).filter(|(_, s)| **s);
+            let mut all: Vec<_> = chosen
+                .map(|(b, _)| (b.key.clone(), b.parent.clone(), b.node.agent))
+                .collect();
+            if shown.contains(&false) {
+                all.push((rest.clone(), None, false));
+            }
+            all
         };
-        let ring = |i: i32| drawn.radius(i, k);
+        let left = garden.settle(i, ar, &wanted(&shown));
+        if !left.is_empty() {
+            for (b, s) in beads.iter().zip(&mut shown) {
+                *s &= !left.contains(&b.key);
+            }
+            garden.settle(i, ar, &wanted(&shown));
+        }
+        let hidden: Vec<&Bead> = beads
+            .iter()
+            .zip(&shown)
+            .filter(|(_, s)| !**s)
+            .map(|(b, _)| b)
+            .collect();
+
+        let hub = &garden.hubs[i];
+        let twigs = &garden.twigs[i];
+        let hot = |key: &String| match beads.iter().find(|b| &b.key == key) {
+            Some(b) => own(b.node),
+            None => hidden.iter().any(|b| own(b.node)),
+        };
+        // Light runs along every line that leads to work.
+        let mut lit: HashSet<&String> = HashSet::new();
+        for key in twigs.keys().filter(|key| hot(key)) {
+            let mut at = Some(key);
+            while let Some(key) = at.filter(|key| lit.insert(key)) {
+                at = twigs.get(key).and_then(|t| t.from.as_ref());
+            }
+        }
+        let stem = motion.glide(&format!("{}#stem", x.id), hub.bend);
+        let root = motion.glide(&format!("{}#root", x.id), hub.root);
+        let end = mix(seat.node, stem, (ar + 6.0) / dist(seat.node, stem).max(1.0));
+        self.wires.push(Wire {
+            path: rounded(&[root, stem, end], 16.0),
+            grown: 1.0,
+            light: if seat.working { Light::Lit } else { Light::Dim },
+            order: 0.0,
+            beads: true,
+        });
+        if seat.working {
+            self.pings.push((seat.node, ar * 1.9));
+        }
+        let mut all: Vec<(&String, &Twig)> = twigs.iter().collect();
+        all.sort_by_key(|(_, t)| (t.depth, t.turn));
+        let places: HashMap<&String, Point> = all
+            .iter()
+            .map(|(key, t)| (*key, motion.glide(key, t.at)))
+            .collect();
         let stirred = s.stirred();
-        let grow = |key: &str, ring: i32| {
-            // Growth runs outward ring by ring.
-            if s.sprouts.contains(key) {
-                let delay = 0.1 + 0.45 * ring as f32 / (plan.last + 1) as f32;
-                let t = ((stirred - delay) / 0.4).clamp(0.0, 1.0);
-                t * t * (3.0 - 2.0 * t)
+        for (key, t) in all {
+            let at = places[key];
+            let bend = motion.glide(&format!("{key}#bend"), t.bend);
+            let (from, start) = match &t.from {
+                Some(f) => (places[f], twigs[f].r),
+                None => (seat.node, ar + 6.0),
+            };
+            let grown = if s.sprouts.contains(key) {
+                // Growth runs outward.
+                ease((stirred - 0.1 * t.depth.min(4) as f32) / 0.55)
             } else {
                 1.0
-            }
-        };
-        let hot = plan.hidden.iter().any(|n| n.busy());
-        let places: Vec<[f32; 2]> = plan
-            .all
-            .iter()
-            .map(|b| motion.glide(&b.key, seat.ground.at(b.cell, plan.scale)))
-            .collect();
-        // The spine is lit as far as the last ring with work on it.
-        let mut from = seat.place[1] + seat.edge;
-        for i in 0..=plan.end() {
-            let busy = hot
-                || plan
-                    .all
-                    .iter()
-                    .any(|b| b.parent.is_none() && b.cell[0] >= i && b.node.busy());
-            let to = ring(i);
-            let path = line(polar(c, [bearing, from]), polar(c, [bearing, to]));
-            self.wire(path, 1.0, tone(busy), 1.0 + i as f32);
-            from = to;
-        }
-        for (i, b) in plan.all.iter().enumerate() {
-            let place = places[i];
-            let at = polar(c, place);
-            let grown = grow(&b.key, b.cell[0]);
-            let busy = b.node.busy();
-            let order = 2.0 + b.cell[0] as f32;
-            if let Some(p) = b.parent {
-                self.wire(
-                    line(polar(c, places[p]), at),
-                    grown,
-                    tone(busy),
-                    order + 1.0,
-                );
-            } else {
-                // Each arc is drawn node to node, and lit as far as the last one at work.
-                let side = b.cell[1].signum();
-                let on_arc = |o: &Branch| {
-                    o.parent.is_none() && o.cell[0] == b.cell[0] && o.cell[1].signum() == side
-                };
-                let before = plan
-                    .all
-                    .iter()
-                    .position(|o| on_arc(o) && o.cell[1] == b.cell[1] - side)
-                    .map_or(bearing, |o| places[o][0]);
-                let past = plan
-                    .all
-                    .iter()
-                    .any(|o| on_arc(o) && o.cell[1].abs() >= b.cell[1].abs() && o.node.busy());
-                self.wire(bow(c, place[1], before, place[0]), grown, tone(past), order);
-            }
-            let r = if b.node.agent { NODE } else { NODE - 2.0 } * k;
+            };
+            let a = mix(from, bend, start / dist(from, bend).max(1.0));
+            let b = mix(at, bend, t.r / dist(at, bend).max(1.0));
+            self.wires.push(Wire {
+                path: rounded(&[a, bend, b], 13.0),
+                grown,
+                light: tone(lit.contains(key)),
+                order: 1.0 + t.depth as f32,
+                beads: t.from.is_none(),
+            });
+            let busy = hot(key);
             if busy {
                 self.glows.push(super::orbit::bloom(
                     at[0],
                     at[1],
-                    r * 3.0,
+                    t.r * 4.0,
                     Color {
-                        a: 0.85 * grown,
-                        ..glow()
+                        a: 0.9 * grown,
+                        ..Color::srgb(0xffb52e)
                     },
                 ));
                 if grown >= 1.0 {
-                    self.pings.push((at, r * 1.7));
+                    self.pings.push((at, t.r * 1.8));
                 }
             }
-            self.medals.push(Medal {
+            let bead = beads.iter().find(|b| &b.key == key);
+            self.discs.push(Disc {
                 at,
-                r,
+                r: t.r,
                 light: tone(busy),
-                agent: b.node.agent,
-                glyph: Some(glyph(b.node)),
+                solid: bead.is_some_and(|b| b.node.agent),
+                glyph: bead.map(|b| glyph(b.node)),
                 grown,
             });
-            let beneath = format!("{}/", b.key);
-            let shown = plan.all.iter().filter(|o| o.key.starts_with(&beneath));
-            let extra = (b.node.count() - 1).saturating_sub(shown.count());
-            self.spots.push(spot(s, x, b, at, r, extra));
-        }
-        if !plan.hidden.is_empty() {
-            let r = NODE * k;
-            let at = polar(c, [bearing, ring(plan.end())]);
-            self.medals.push(Medal {
-                at,
-                r,
-                light: tone(hot),
-                agent: false,
-                glyph: None,
-                grown: 1.0,
+            self.spots.push(match bead {
+                Some(b) => spot(s, x, b, at, t.r),
+                None => more(x, &hidden, at, t.r, tone(busy)),
             });
-            self.spots.push(more(x, &plan.hidden, at, r, hot));
         }
     }
 
-    /// The gathered drawing: light behind, wires, moving light, medallions, then what can be pressed.
+    /// The gathered drawing: light behind, lines, moving light, discs, then what can be pressed.
     pub fn finish(self, s: &State) -> Vec<El> {
         let Crown {
             wires,
-            medals,
+            discs,
             glows,
             spots,
             pings,
@@ -882,12 +1132,25 @@ impl Crown {
                     path.push(along(&w.path, w.grown));
                     path
                 };
-                let tint = Color::srgba(match w.light {
-                    Light::Lit => 0xffc658e0,
-                    Light::Warm => 0xf0bb6c78,
-                    Light::Dim => 0xc99c6440,
-                });
-                s = s.stroke(path, if w.light == Light::Lit { 2.0 } else { 1.3 }, tint);
+                let (tint, width, bright) = match w.light {
+                    Light::Lit => (0xffc65af0, 1.5, 1.0),
+                    Light::Warm => (0xf0bd7cb0, 1.0, 0.85),
+                    Light::Dim => (0xdba66c78, 0.85, 0.5),
+                };
+                if w.light == Light::Lit {
+                    s = s.stroke(path.clone(), 5.0, Color::srgba(0xffae3020));
+                }
+                s = s.stroke(path, width, Color::srgba(tint));
+                if w.beads && w.grown >= 1.0 {
+                    let bead = Color {
+                        a: bright,
+                        ..cream()
+                    };
+                    for (t, r) in [(0.42, 0.8), (0.5, 1.3), (0.58, 0.8)] {
+                        let [x, y] = along(&w.path, t);
+                        s = s.fill(circle(x, y, r, 8), bead);
+                    }
+                }
             }
             s
         })));
@@ -896,33 +1159,33 @@ impl Crown {
             parts.push(cover(canvas_with_live(&s.flow_rev, move |_, _, mut s| {
                 let now = phase.get();
                 for (path, order) in &flows {
-                    // Each wire follows the one before it, so light runs outward.
-                    let t = (now - order * 0.5).rem_euclid(1.0);
-                    for t in [t, (t + 0.5).fract()] {
-                        let fade = (t * PI).sin();
-                        let tint = |a: f32| Color {
-                            a: a * fade,
-                            ..cream()
-                        };
-                        let [x, y] = along(path, t);
-                        let tail = along(path, t - 0.09);
-                        s = s.line(tail, [x, y], 2.0, LineCap::Round, tint(0.55));
-                        s = s.fill(circle(x, y, 1.9, 10), tint(1.0));
+                    // Light passes outward, on every third line at a time.
+                    let t = (now * 3.0 - order).rem_euclid(3.0);
+                    if t >= 1.0 {
+                        continue;
                     }
+                    let [x, y] = along(path, t);
+                    // Points lie four pixels apart, so the tail is as long on every line.
+                    let long = (9.0 / path.len() as f32).min(t);
+                    let tail: Vec<_> = steps(8)
+                        .map(|k| along(path, t - long * (1.0 - k)))
+                        .collect();
+                    s = s.stroke(tail, 2.0, Color { a: 0.7, ..cream() });
+                    s = s.fill(circle(x, y, 2.0, 10), cream());
                 }
                 for (i, ([x, y], reach)) in pings.iter().enumerate() {
                     let t = (now + i as f32 * 0.37).fract();
                     let tint = Color {
-                        a: 0.75 * (1.0 - t).powi(2),
+                        a: 0.7 * (1.0 - t).powi(2),
                         ..glow()
                     };
-                    s = s.stroke(ring(*x, *y, reach * (0.4 + 0.9 * t), 28), 1.3, tint);
+                    s = s.stroke(ring(*x, *y, reach * (0.5 + 0.8 * t), 28), 1.1, tint);
                 }
                 s
             })));
         }
         parts.push(cover(canvas_with(move |_, _| {
-            medals.iter().fold(Shape::new(), draw)
+            discs.iter().fold(Shape::new(), draw)
         })));
         parts.extend(spots);
         parts
@@ -933,67 +1196,68 @@ fn cover(canvas: El) -> El {
     canvas.absolute(0.0, 0.0).w_full().h_full().a11y_hidden()
 }
 
-/// Draws a medallion: bright when at work, plain when at rest.
-fn draw(s: Shape, m: &Medal) -> Shape {
-    let k = ((m.grown - 0.6) / 0.4).clamp(0.0, 1.0);
+fn shown(grown: f32) -> f32 {
+    ((grown - 0.6) / 0.4).clamp(0.0, 1.0)
+}
+
+fn draw(s: Shape, d: &Disc) -> Shape {
+    let k = shown(d.grown);
     if k <= 0.0 {
         return s;
     }
-    let ([x, y], r) = (m.at, m.r * k);
-    let (face, rim, ink) = match m.light {
-        Light::Lit => (Color::srgb(0xf7bd52), cream(), Color::srgb(0x3a2006)),
-        Light::Warm => (
-            Color::srgb(0x3a2515),
-            Color::srgba(0xf0bb6cd0),
-            Color::srgb(0xf6d9a8),
-        ),
-        Light::Dim => (
-            Color::srgb(0x211813),
-            Color::srgba(0xc99c6470),
-            Color::srgba(0xd9b98ba0),
-        ),
+    let ([x, y], r) = (d.at, d.r * k);
+    let (face, rim) = match (d.light, d.solid) {
+        (Light::Lit, _) => (0xf7b51eff, 0xffe6aaff),
+        (Light::Warm, true) => (0xf0dfc3ff, 0xfff6e2ff),
+        (Light::Warm, false) => (0x18100bff, 0xf3dfbef0),
+        (Light::Dim, true) => (0x8d7657ff, 0xa58c69ff),
+        (Light::Dim, false) => (0x15100cff, 0xc9a57ca0),
     };
-    let outline = |r: f32| {
-        if m.agent {
-            hexagon([x, y], r)
-        } else {
-            circle(x, y, r, 32)
-        }
-    };
-    let mut s = s.fill(outline(r), face);
-    let mut edge = outline(r);
-    edge.push(edge[0]);
-    s = s.stroke(edge, if m.light == Light::Lit { 1.6 } else { 1.1 }, rim);
-    if let Some(glyph) = m.glyph {
+    let mut s = s.fill(circle(x, y, r, 32), Color::srgba(face)).stroke(
+        ring(x, y, r, 32),
+        1.1,
+        Color::srgba(rim),
+    );
+    if let Some(glyph) = d.glyph {
         let size = r * 0.5;
+        let ink = ink_on(d.light, d.solid);
         for line in glyph.strokes() {
             let line = line.iter().map(|p| [x + p[0] * size, y + p[1] * size]);
-            s = s.stroke(line.collect::<Vec<_>>(), (r * 0.12).max(1.0), ink);
+            s = s.stroke(line.collect::<Vec<_>>(), (r * 0.11).max(0.9), ink);
         }
     }
     s
 }
 
+/// What can be hovered and pressed on a disc.
 fn button(key: String, at: [f32; 2], r: f32, words: String) -> El {
-    let r = r + 2.0;
+    let reach = r + 2.0;
     el().key(key)
         .role("button")
         .label(words.replace('\n', ". "))
         .help(words)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .absolute(at[0] - r, at[1] - r)
-        .size(r * 2.0, r * 2.0)
-        .radius(r)
+        .absolute(at[0] - reach, at[1] - reach)
+        .size(reach * 2.0, reach * 2.0)
+        .radius(reach)
         .border(1.5, Color::TRANSPARENT)
         .hover_border(cream())
         .center()
 }
 
-/// The words behind a medallion, which opens what it stands for.
-fn spot(s: &State, x: &Session, b: &Branch, at: [f32; 2], r: f32, extra: usize) -> El {
+fn ink_on(light: Light, solid: bool) -> Color {
+    match (light, solid) {
+        (Light::Lit, _) | (_, true) => Color::srgb(0x2a1a0c),
+        (Light::Warm, false) => cream(),
+        (Light::Dim, false) => Color::srgba(0xdcbf96b8),
+    }
+}
+
+/// The words behind a node, which opens what it stands for.
+fn spot(s: &State, x: &Session, b: &Bead, at: [f32; 2], r: f32) -> El {
     let n = b.node;
-    let mut words = n.name.clone();
+    let mut words = format!("{}{}", b.via, n.name);
     if n.copies > 1 {
         words += &format!(" ×{}", n.copies);
     }
@@ -1005,30 +1269,34 @@ fn spot(s: &State, x: &Session, b: &Branch, at: [f32; 2], r: f32, extra: usize) 
     } else {
         words += &format!("\n{}", memory(n.rss));
     }
-    if extra > 0 {
-        words += &format!("\n{extra} more beneath it");
-    }
     let target = n.session.clone();
     let owner = x.id.clone();
-    button(format!("branch-{}", b.key), at, r, words).on_press(move |s: &mut State| match &target {
+    let key = format!("bead-{}", b.key);
+    button(key, at, r, words).on_press(move |s: &mut State| match &target {
         Some(id) => s.select(id.clone()),
         None => open_tree(s, &owner),
     })
 }
 
 /// Stands for what does not fit.
-fn more(x: &Session, hidden: &[&Node], at: [f32; 2], r: f32, hot: bool) -> El {
+fn more(x: &Session, hidden: &[&Bead], at: [f32; 2], r: f32, light: Light) -> El {
     const NAMED: usize = 12;
-    let mut words: Vec<&str> = hidden.iter().take(NAMED).map(|n| n.name.as_str()).collect();
+    let mut words: Vec<&str> = hidden
+        .iter()
+        .take(NAMED)
+        .map(|b| b.node.name.as_str())
+        .collect();
     if hidden.len() > NAMED {
         words.push("…");
     }
     let owner = x.id.clone();
-    button(format!("more-{}", x.id), at, r, words.join("\n"))
+    let key = format!("more-{}", x.id);
+    let count = format!("+{}", hidden.len());
+    button(key, at, r, words.join("\n"))
         .child(
-            text(format!("+{}", hidden.len()))
+            text(count)
                 .font(mono_font(r * 0.8))
-                .color(if hot { Color::srgb(0x3a2006) } else { tan() }),
+                .color(ink_on(light, false)),
         )
         .on_press(move |s: &mut State| open_tree(s, &owner))
 }
@@ -1048,6 +1316,7 @@ pub struct Motion {
     last: HashMap<String, [f32; 2]>,
     next: HashMap<String, [f32; 2]>,
     t: f32,
+    pub garden: Garden,
 }
 
 impl Motion {
@@ -1136,76 +1405,123 @@ mod tests {
         assert_eq!(got[3].rss >> 20, 11);
     }
 
+    /// Ids and wanted nodes: subagents, then processes of which every third has a child.
+    fn wanted(agents: usize, each: usize) -> Vec<Vec<(String, Option<String>, bool)>> {
+        let one = |a: usize| {
+            let key = |i: usize| format!("{a}/{i}");
+            (0..each)
+                .map(|i| {
+                    let child = i > each / 2 && i % 3 == 0;
+                    (key(i), child.then(|| key(i - 1)), i <= each / 3)
+                })
+                .collect()
+        };
+        (0..agents).map(one).collect()
+    }
+
+    fn planted(
+        size: [f32; 2],
+        dial: f32,
+        ar: f32,
+        all: &[Vec<(String, Option<String>, bool)>],
+    ) -> (Garden, usize) {
+        let ids: Vec<String> = (0..all.len()).map(|i| format!("agent {i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut garden = Garden::default();
+        garden.plan(size, dial, ar, &ids, &vec![90.0; ids.len()]);
+        let left = all
+            .iter()
+            .enumerate()
+            .map(|(i, w)| garden.settle(i, ar, w).len())
+            .sum();
+        (garden, left)
+    }
+
     #[test]
-    fn trees_stay_in_their_wedge_and_apart() {
-        for size in [[860.0, 420.0], [820.0, 700.0], [1600.0, 740.0]] {
-            for counts in [vec![60], vec![3, 0], vec![30, 1, 12, 5, 20, 0, 9, 14]] {
-                let forest: Vec<Vec<Node>> = counts
+    fn branches_keep_apart() {
+        for (size, dial, ar, most) in [
+            ([520.0, 600.0], 66.0, 12.0, 6),
+            ([820.0, 440.0], 74.0, 12.0, 8),
+            ([1240.0, 680.0], 125.0, 17.0, 12),
+            ([2400.0, 1200.0], 160.0, 17.0, 12),
+        ] {
+            for n in [0, 1, 2, 5, most] {
+                let (garden, _) = planted(size, dial, ar, &wanted(n, 60 / n.max(4)));
+                let hubs = garden.hubs.iter().map(|h| (h.at, ar));
+                let twigs = garden
+                    .twigs
                     .iter()
-                    .map(|&count| {
-                        (0..count)
-                            .map(|i| Node {
-                                name: i.to_string(),
-                                agent: i % 3 == 0,
-                                kids: if i % 3 == 1 {
-                                    processes(&host())
-                                } else {
-                                    vec![]
-                                },
-                                ..Default::default()
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let needs: Vec<f32> = forest.iter().map(|n| need(n)).collect();
-                let parts = wedges(size, 110.0, &needs);
-                assert!(parts.iter().map(|p| p[1] * 2.0).sum::<f32>() <= TAU + 0.05);
-                let mut at: Vec<([f32; 2], f32)> = Vec::new();
-                for (nodes, [bearing, half]) in forest.iter().zip(parts) {
-                    let ground = Ground {
-                        center: size.map(|v| v * 0.5),
-                        size,
-                        bearing,
-                        half,
-                        first: 160.0,
-                    };
-                    let plan = Plan::new("id", nodes, ground);
-                    let shown = plan.all.len();
-                    let hidden: usize = plan.hidden.iter().map(|n| n.count()).sum();
-                    let total: usize = nodes.iter().map(Node::count).sum();
-                    assert_eq!(shown + hidden, total);
-                    let r = NODE * plan.scale;
-                    at.extend(plan.all.iter().map(|b| {
-                        let place = ground.at(b.cell, plan.scale);
-                        (polar(ground.center, place), r)
-                    }));
-                }
-                for (i, (a, r)) in at.iter().enumerate() {
-                    assert!((0..2).all(|k| a[k] >= *r && a[k] + r <= size[k]), "{a:?}");
-                    for (b, q) in &at[..i] {
-                        let gap = (a[0] - b[0]).hypot(a[1] - b[1]);
-                        assert!(gap > r + q, "{a:?} {b:?} in {size:?}");
+                    .flat_map(|t| t.values().map(|t| (t.at, t.r)));
+                let all: Vec<_> = hubs.chain(twigs).collect();
+                for (i, (a, ra)) in all.iter().enumerate() {
+                    assert!(a[0] > *ra && a[0] < size[0] - ra, "{a:?} in {size:?}");
+                    assert!(a[1] > *ra && a[1] < size[1] - ra, "{a:?} in {size:?}");
+                    assert!(
+                        dist(*a, [size[0] * 0.5, size[1] * 0.5]) > dial + ra,
+                        "{a:?} {size:?}"
+                    );
+                    for (b, rb) in &all[..i] {
+                        assert!(dist(*a, *b) > ra + rb, "{a:?} {b:?}, {n} in {size:?}");
                     }
                 }
             }
         }
-        assert!(wedges([800.0, 600.0], 100.0, &[]).is_empty());
+        // A usual day leaves hardly anything out of a full-size window.
+        assert!(planted([1520.0, 780.0], 148.0, 17.0, &wanted(10, 7)).1 <= 3);
     }
 
     #[test]
-    fn subagents_with_one_name_keep_apart() {
-        let agent = |status: &str| crate::sampler::Subagent {
-            session: None,
-            name: "Explore".into(),
-            description: "Same".into(),
-            status: status.into(),
+    fn a_command_that_comes_and_goes_moves_nothing_else() {
+        let all = wanted(6, 6);
+        let (mut garden, _) = planted([1240.0, 680.0], 125.0, 17.0, &all);
+        let places = |g: &Garden| -> Vec<(String, String)> {
+            let twigs = g.twigs.iter().flatten();
+            let mut all: Vec<_> = twigs
+                .map(|(k, t)| (k.clone(), format!("{:?}", t.at)))
+                .collect();
+            all.sort();
+            all
         };
-        let x = Session {
-            subagents: vec![agent("Done"), agent("Working"), agent("Done")],
-            ..Default::default()
+        let before = places(&garden);
+        let mut more = all[2].clone();
+        more.insert(0, ("2/git".into(), None, false));
+        assert!(garden.settle(2, 17.0, &more).is_empty());
+        assert_eq!(places(&garden).len(), before.len() + 1);
+        garden.settle(2, 17.0, &all[2]);
+        assert_eq!(places(&garden), before);
+    }
+
+    #[test]
+    fn work_is_shown_before_idle_processes() {
+        let node = |name: &str, cpu: f32, agent: bool| Node {
+            name: name.into(),
+            cpu,
+            agent,
+            ..Node::default()
         };
-        let keys: HashSet<String> = subagents(&x).iter().map(|n| path("id", n)).collect();
-        assert_eq!(keys.len(), 3);
+        let mut nodes: Vec<Node> = (0..20)
+            .map(|i| node(&format!("idle{i}"), 0.0, false))
+            .collect();
+        let mut shell = node("bash", 0.0, false);
+        shell.kids.push(node("cargo", 50.0, false));
+        nodes.push(shell);
+        nodes.push(node("worker", 0.0, true));
+        let mut beads = Vec::new();
+        flatten(&nodes, "id", &[], &mut beads);
+        let shown = choose(&beads, 9);
+        let names: Vec<&str> = beads
+            .iter()
+            .zip(&shown)
+            .filter(|(_, s)| **s)
+            .map(|(b, _)| b.node.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["idle0", "idle1", "idle2", "bash", "cargo", "worker"]
+        );
+        assert!(choose(&[], 7).is_empty());
+        let turns = rounded(&[[0.0, 0.0], [50.0, 0.0], [50.0, 80.0]], 20.0);
+        assert!(turns.windows(2).all(|w| dist(w[0], w[1]) < 5.0));
     }
 
     #[test]
@@ -1226,6 +1542,22 @@ mod tests {
         assert_eq!(of(false, "comfy-mcp"), Glyph::Pen);
         assert_eq!(of(false, "md-mcp"), Glyph::Plug);
         assert_eq!(of(false, "ffmpeg"), Glyph::Cube);
+    }
+
+    #[test]
+    fn subagents_with_one_name_keep_apart() {
+        let agent = |status: &str| crate::sampler::Subagent {
+            session: None,
+            name: "Explore".into(),
+            description: "Same".into(),
+            status: status.into(),
+        };
+        let x = Session {
+            subagents: vec![agent("Done"), agent("Working"), agent("Done")],
+            ..Default::default()
+        };
+        let keys: HashSet<String> = subagents(&x).iter().map(|n| path("id", n)).collect();
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]

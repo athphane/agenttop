@@ -85,63 +85,52 @@ pub struct State {
     pulse_until: f64,
     pulse_tick: f64,
     pub order: Vec<String>,
-    /// The dial position last drawn: page start and the index facing the branches.
-    pub dial: std::cell::Cell<(usize, f32)>,
-    /// The dial position a turn starts from.
-    pub turn_from: (usize, f32),
-    turn: Turn,
     /// Whether the drawn branches have work moving along them, and how far it has moved.
     pub flowing: std::cell::Cell<bool>,
     pub flow: rune::Live<f32>,
     pub flow_rev: rune::LiveRev,
     flow_tick: f64,
-    /// Branch positions last drawn at rest, and the agent they belong to.
-    pub drawn: std::cell::RefCell<(String, std::collections::HashMap<String, [f32; 2]>)>,
-    /// Paths of branches that have just appeared.
+    /// What each session has spawned.
+    pub trees: std::collections::HashMap<String, Vec<spawned::Node>>,
+    /// Keys of branches that have just appeared.
     pub sprouts: std::collections::HashSet<String>,
-    stir_at: f64,
+    /// Counts the times agents and branches have had to make room, and how far that has got.
+    pub stirs: u64,
+    stir: Stir,
+    pub motion: std::cell::RefCell<spawned::Motion>,
+    /// Whether the inspector was open at the last poll.
+    inspected: bool,
     /// Agents that stopped working and have not been opened since; true if they failed.
     pub alerts: std::collections::HashMap<String, bool>,
     /// Chart hover: metric and pointer x as a fraction of the plot width.
     pub hover: Option<(bool, f32)>,
 }
 
-/// The dial turning to a newly selected agent, whose branches then grow.
+/// Agents and branches moving to make room for a change.
 #[derive(Clone, Copy, PartialEq)]
-enum Turn {
-    /// Chosen since the last poll, whose clock starts it.
+enum Stir {
+    /// Asked for since the last poll, whose clock starts it.
     Pending,
     Since(f64),
     Done,
 }
 
-const TURN_SECONDS: f64 = 0.55;
-const GROW_DELAY: f64 = 0.3;
-const GROW_SECONDS: f64 = 0.95;
+const STIR_SECONDS: f64 = 0.9;
 const FLOW_TICK: f64 = 1.0 / 30.0;
-const STIR_SECONDS: f64 = 0.7;
 
 impl State {
-    /// How far the dial has turned and the branches have grown, each from 0 to 1.
-    pub fn turned(&self) -> (f32, f32) {
-        match self.turn {
-            Turn::Pending => (0.0, 0.0),
-            Turn::Done => (1.0, 1.0),
-            Turn::Since(at) => {
-                let t = self.clock - at;
-                let part = |from: f64, over: f64| ((t - from) / over).clamp(0.0, 1.0) as f32;
-                let turn = part(0.0, TURN_SECONDS);
-                (
-                    turn * turn * (3.0 - 2.0 * turn),
-                    part(GROW_DELAY, GROW_SECONDS),
-                )
-            }
+    /// How far agents and branches have settled, from 0 to 1.
+    pub fn stirred(&self) -> f32 {
+        match self.stir {
+            Stir::Pending => 0.0,
+            Stir::Done => 1.0,
+            Stir::Since(at) => ((self.clock - at) / STIR_SECONDS).clamp(0.0, 1.0) as f32,
         }
     }
 
-    /// How far branches have settled since a process last started or ended, from 0 to 1.
-    pub fn stirred(&self) -> f32 {
-        ((self.clock - self.stir_at) / STIR_SECONDS).clamp(0.0, 1.0) as f32
+    fn stir(&mut self) {
+        self.stirs += 1;
+        self.stir = Stir::Pending;
     }
 
     /// Notes agents that stopped working, until they work again or are opened.
@@ -202,16 +191,16 @@ impl State {
             inspect: false,
             folded: Default::default(),
             flash: rune::Live::new(0.0),
-            dial: Default::default(),
-            turn_from: (0, 0.0),
-            turn: Turn::Done,
             flowing: Default::default(),
             flow: rune::Live::new(0.0),
             flow_rev: rune::LiveRev::new(),
             flow_tick: 0.0,
-            drawn: Default::default(),
+            trees: Default::default(),
             sprouts: Default::default(),
-            stir_at: f64::NEG_INFINITY,
+            stirs: 0,
+            stir: Stir::Done,
+            motion: Default::default(),
+            inspected: false,
             alerts: Default::default(),
             pulse_until: 0.0,
             pulse_tick: 0.0,
@@ -234,15 +223,7 @@ impl State {
             rss: frame.rss,
         });
         self.watch(&frame);
-        let before = self
-            .orbit()
-            .then(|| self.selected_session())
-            .flatten()
-            .map(|x| (x.id.clone(), spawned::paths(self, x)));
-        // The first agents to arrive grow their branches.
-        if self.frame.sessions.is_empty() && !frame.sessions.is_empty() && !self.demo {
-            self.turn = Turn::Pending;
-        }
+        let before = (self.order.clone(), spawned::keys(&self.order, &self.trees));
         let ids: Vec<&str> = frame.sessions.iter().map(|s| s.id.as_str()).collect();
         self.order.retain(|k| ids.contains(&k.as_str()));
         for id in ids {
@@ -272,14 +253,12 @@ impl State {
             });
         }
         self.frame = frame;
-        if let Some((id, before)) = before
-            && let Some(x) = self.selected_session().filter(|x| x.id == id)
-        {
-            let after = spawned::paths(self, x);
-            if after != before {
-                self.sprouts = after.into_iter().filter(|p| !before.contains(p)).collect();
-                self.stir_at = self.clock;
-            }
+        self.trees = spawned::trees(&self.frame);
+        let after = spawned::keys(&self.order, &self.trees);
+        if before.0 != self.order || before.1 != after {
+            let old: std::collections::HashSet<String> = before.1.into_iter().collect();
+            self.sprouts = after.into_iter().filter(|k| !old.contains(k)).collect();
+            self.stir();
         }
     }
 
@@ -388,9 +367,9 @@ impl State {
             self.pulse_until = self.clock + PULSE_SECONDS;
         }
         if self.orbit() && self.selected_session().is_some_and(|x| x.id != key) {
-            self.turn_from = self.dial.get();
-            self.turn = Turn::Pending;
-            self.stir_at = f64::NEG_INFINITY;
+            // A change of selection must not grow the same branches twice.
+            self.sprouts.clear();
+            self.stir();
         }
         self.alerts.remove(&key);
         self.selection = key;
@@ -608,16 +587,20 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let mut wake: f64 = 1.0;
-    match s.turn {
-        Turn::Pending => s.turn = Turn::Since(clock),
-        Turn::Since(at) if clock - at >= GROW_DELAY + GROW_SECONDS => {
-            s.turn = Turn::Done;
+    if s.inspected != s.inspect {
+        s.inspected = s.inspect;
+        s.stir();
+    }
+    match s.stir {
+        Stir::Pending => s.stir = Stir::Since(clock),
+        Stir::Since(at) if clock - at >= STIR_SECONDS => {
+            s.stir = Stir::Done;
+            s.sprouts.clear();
             changed = true;
         }
         _ => {}
     }
-    // One frame past the end leaves the branches at rest.
-    if s.turn != Turn::Done || s.orbit() && clock - s.stir_at < STIR_SECONDS + 0.05 {
+    if s.orbit() && s.stir != Stir::Done {
         changed = true;
         wake = 1.0 / 60.0;
     }
@@ -1138,23 +1121,26 @@ mod tests {
     }
 
     #[test]
-    fn a_new_process_sprouts_on_the_selected_agent() {
+    fn a_new_process_sprouts_on_any_agent() {
         let mut s = State::new();
         let mut f = demo::frames().pop().unwrap();
         s.show(Arc::new(f.clone()));
-        s.select(f.sessions[1].id.clone());
-        s.clock = 5.0;
+        assert_eq!(s.stirred(), 0.0);
+        s.stir = Stir::Done;
         s.show(Arc::new(f.clone()));
         assert_eq!(s.stirred(), 1.0);
-        f.hosts[1].members.push(crate::sampler::Member {
+        f.hosts[3].members.push(crate::sampler::Member {
             pid: 9,
             depth: 1,
             name: "git".into(),
             ..Default::default()
         });
-        s.show(Arc::new(f));
+        s.show(Arc::new(f.clone()));
         assert_eq!(s.stirred(), 0.0);
-        assert_eq!(s.sprouts.iter().collect::<Vec<_>>(), ["/git"]);
+        assert_eq!(
+            s.sprouts.iter().collect::<Vec<_>>(),
+            [&format!("{}/git", f.sessions[3].id)]
+        );
     }
 
     #[test]

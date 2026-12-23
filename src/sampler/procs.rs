@@ -185,6 +185,7 @@ impl Table {
             }
             rows.insert(row.pid, row);
         }
+        drop_stale_parents(&mut rows);
         rows
     }
 
@@ -227,6 +228,17 @@ impl Table {
             );
         }
         out
+    }
+}
+
+/// Windows keeps the parent id of a process whose parent has exited, and may give that id to a
+/// new process. A parent that started after its child is such a stranger.
+fn drop_stale_parents(rows: &mut HashMap<u32, Proc>) {
+    let starts: HashMap<u32, f64> = rows.iter().map(|(pid, p)| (*pid, p.start)).collect();
+    for p in rows.values_mut() {
+        if starts.get(&p.parent).is_some_and(|at| *at > p.start) {
+            p.parent = 0;
+        }
     }
 }
 
@@ -300,6 +312,22 @@ mod tests {
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_a_parent() {
+        let row = |pid, parent, start| Proc {
+            pid,
+            parent,
+            start,
+            ..Proc::default()
+        };
+        let mut rows: HashMap<u32, Proc> = [row(1, 0, 50.0), row(2, 1, 10.0), row(3, 1, 50.0)]
+            .into_iter()
+            .map(|p| (p.pid, p))
+            .collect();
+        drop_stale_parents(&mut rows);
+        assert_eq!((rows[&2].parent, rows[&3].parent), (0, 1));
     }
 
     #[test]

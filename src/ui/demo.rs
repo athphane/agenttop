@@ -217,22 +217,27 @@ fn session(i: usize, at: i64) -> Session {
             },
             ..Default::default()
         },
-        subagents: if i == 1 {
-            [
+        subagents: match i {
+            1 => &[
                 ("Browser", "Check mobile checkout", "Working"),
                 ("Explore", "Map payment routes", "Done"),
-            ]
-            .into_iter()
-            .map(|(name, description, status)| crate::sampler::Subagent {
-                session: None,
-                name: name.into(),
-                description: description.into(),
-                status: status.into(),
-            })
-            .collect()
-        } else {
-            vec![]
-        },
+            ][..],
+            2 => &[("Explore", "Compare module versions", "Done")],
+            3 => &[
+                ("Worker", "Rebuild login screen", "Working"),
+                ("Worker", "Port push notifications", "Working"),
+                ("Review", "Check accessibility", "Done"),
+            ],
+            _ => &[],
+        }
+        .iter()
+        .map(|(name, description, status)| crate::sampler::Subagent {
+            session: None,
+            name: name.to_string(),
+            description: description.to_string(),
+            status: status.to_string(),
+        })
+        .collect(),
         agent: spec.agent.into(),
         pid: 40_000 + i as u32 * 17,
         id: if spec.status == "Running" {

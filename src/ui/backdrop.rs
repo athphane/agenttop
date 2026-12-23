@@ -1,7 +1,7 @@
 //! The lit room behind the interface: smoked amber haze, out-of-focus lights and a vignette,
 //! with thin edge furniture and micro labels framing the screen.
 
-use rune::{Color, El, Shape, canvas_with, el, text};
+use rune::{Color, El, Shape, canvas_with, el};
 
 use super::theme::*;
 
@@ -106,22 +106,8 @@ fn furniture() -> El {
     .a11y_hidden()
 }
 
-fn edge_label(t: &str, x: f32, y: f32, left: bool) -> El {
-    text(t.to_string())
-        .font(micro(8.0))
-        .color(Color::srgba(0xd4a86a80))
-        .absolute(x, y)
-        .w(150.0)
-        .h(12.0)
-        .rotate(if left {
-            -std::f32::consts::FRAC_PI_2
-        } else {
-            std::f32::consts::FRAC_PI_2
-        })
-}
-
 pub fn view(w: f32, h: f32) -> El {
-    let mut layer = el()
+    let layer = el()
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -164,15 +150,5 @@ pub fn view(w: f32, h: f32) -> El {
                 .a11y_hidden(),
         )
         .child(furniture());
-    for (i, y) in [h * 0.2, h * 0.6].into_iter().enumerate() {
-        let caption = if i == 0 {
-            "STRUCTURE 02.45"
-        } else {
-            "AGENT ARCHIVE 01.20"
-        };
-        layer = layer
-            .child(edge_label(caption, -68.0, y + 60.0, true))
-            .child(edge_label(caption, w - 82.0, y + 60.0, false));
-    }
     layer.a11y_hidden()
 }

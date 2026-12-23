@@ -8,7 +8,7 @@ use crate::sampler::Session;
 use crate::sampler::log::Action;
 
 use super::State;
-use super::spawned::{Crown, Ground, Seat, share, wanted};
+use super::spawned::{Crown, Ground, Seat, need, polar, wedges};
 use super::theme::*;
 
 const SLOTS: usize = 48;
@@ -59,15 +59,15 @@ impl Field {
             w,
             h,
             c: [w * 0.5, h * 0.5],
-            r: (h * 0.25).min(w * 0.112).clamp(78.0, 230.0),
+            r: (h * 0.155).min(w * 0.1).clamp(70.0, 150.0),
         }
     }
     fn compact(&self) -> bool {
-        self.w < 900.0
+        self.w < 900.0 || self.h < 460.0
     }
-    /// Agents that fit on each flank of the dial.
-    fn rows(&self) -> usize {
-        ((self.h / 80.0) as usize).clamp(3, 8)
+    /// Agents that fit around the dial.
+    fn capacity(&self) -> usize {
+        if self.compact() { 8 } else { 12 }
     }
     fn ring_r(&self) -> f32 {
         self.r
@@ -76,29 +76,13 @@ impl Field {
         self.c
     }
     fn agent_r(&self) -> f32 {
-        if self.compact() { 11.0 } else { 14.0 }
+        if self.compact() { 14.0 } else { 20.0 }
     }
-    /// The wire that carries an agent's name out to its branches.
-    fn trunk(&self) -> f32 {
-        if self.compact() { 88.0 } else { 116.0 }
-    }
-    /// An agent's place on one flank. Agents bow around the dial.
-    fn agent(&self, dir: f32, y: f32) -> [f32; 2] {
-        let k = (y - self.h * 0.5) / (self.h * 0.68);
-        let out = self.r * 0.9 + self.agent_r() * 2.0 + 12.0;
-        [self.w * 0.5 + dir * out * (1.0 - k * k).max(0.2).sqrt(), y]
-    }
-    fn ground(&self, dir: f32, node: [f32; 2], height: f32) -> Ground {
-        let hub = [
-            node[0] + dir * (self.agent_r() + 8.0 + self.trunk()),
-            node[1],
-        ];
-        Ground {
-            hub,
-            dir,
-            width: self.w * 0.5 - (hub[0] - self.w * 0.5).abs() - 10.0,
-            height,
-        }
+    /// How far `n` agents stand from the centre, with room for their names.
+    fn agents(&self, n: usize) -> f32 {
+        let near = self.r * 0.86 + self.agent_r() * 2.0 + 18.0;
+        let room = n as f32 * (self.agent_r() * 2.0 + 60.0) / TAU;
+        near.max(room.min(self.h * 0.3))
     }
     /// Action node radius on the inner ring.
     fn node(&self, count: usize) -> f32 {
@@ -282,10 +266,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let current_id = current.map(|c| c.id.as_str()).unwrap_or("");
     let sel = ordered.iter().position(|x| x.id == current_id).unwrap_or(0);
     let mut f = Field::new(fw, fh);
-    // Agents fill both flanks from the top. The arrows traverse all pages.
-    let rows = f.rows();
-    let start = sel / (rows * 2) * (rows * 2);
-    let visible = &ordered[start..total_agents.min(start + rows * 2)];
+    // Agents stand around the dial, clockwise. The arrows traverse all pages.
+    let capacity = f.capacity();
+    let start = sel / capacity * capacity;
+    let visible = &ordered[start..total_agents.min(start + capacity)];
     let n = visible.len();
     let t = if cx.is_reduced_motion() {
         1.0
@@ -296,61 +280,50 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     motion.begin(s.stirs, s.inspect, t);
     f.c = motion.glide("core", f.c);
     f.r = motion.glide("core-radius", [f.r, 0.0])[0];
-    // Busy flanks give their height to the selected agent first, then to working ones.
-    let mut seats: Vec<Option<Seat>> = visible.iter().map(|_| None).collect();
-    for (side, dir) in [(0, 1.0), (1, -1.0)] {
-        let own: Vec<usize> = (side..n).step_by(2).collect();
-        let level = f.ground(dir, f.agent(dir, fh * 0.5), 0.0);
-        let wants: Vec<(f32, f32)> = own
-            .iter()
-            .map(|&j| {
-                let x = visible[j];
-                let want = s
-                    .trees
-                    .get(&x.id)
-                    .map_or(0.0, |nodes| wanted(nodes, &level));
-                let weight = if x.id == current_id {
-                    4.0
-                } else if x.data.status == "Working" {
-                    2.0
-                } else {
-                    1.0
-                };
-                (want, weight)
-            })
-            .collect();
-        let gap = 12.0;
-        let room = fh - 20.0 - gap * own.len().saturating_sub(1) as f32;
-        let heights = share(room, 40.0, &wants);
-        let spare = (room - heights.iter().sum::<f32>()).max(0.0) / own.len().max(1) as f32;
-        let mut top = 10.0;
-        for (&j, height) in own.iter().zip(heights) {
-            let x = visible[j];
-            let y = top + (height + spare) * 0.5;
-            top += height + spare + gap;
-            let node = motion.glide(&format!("agent-{}", x.id), f.agent(dir, y));
-            seats[j] = Some(Seat {
+    // Large trees get wide wedges, and the selected agent and working ones get more still.
+    let needs: Vec<f32> = visible
+        .iter()
+        .map(|x| {
+            let favour = if x.id == current_id {
+                1.5
+            } else if x.data.status == "Working" {
+                1.2
+            } else {
+                1.0
+            };
+            favour * need(s.trees.get(&x.id).map_or(&[], Vec::as_slice))
+        })
+        .collect();
+    let root = f.agents(n);
+    let ar = f.agent_r();
+    let seats: Vec<Seat> = visible
+        .iter()
+        .zip(wedges([fw, fh], root, &needs))
+        .map(|(x, [bearing, half])| {
+            let place = motion.glide(&format!("agent-{}", x.id), [bearing, root]);
+            Seat {
                 session: x,
-                node,
-                edge: f.agent_r() + 9.0,
-                ground: f.ground(dir, node, height),
+                center: f.c,
+                place,
+                node: polar(f.c, place),
+                edge: ar + 10.0,
+                ground: Ground {
+                    center: [fw * 0.5, fh * 0.5],
+                    size: [fw, fh],
+                    bearing,
+                    half,
+                    first: root + ar + if f.compact() { 34.0 } else { 46.0 },
+                },
                 working: x.data.status == "Working",
-            });
-        }
-    }
-    let seats: Vec<Seat> = seats.into_iter().flatten().collect();
+            }
+        })
+        .collect();
     let places: Vec<[f32; 2]> = seats.iter().map(|seat| seat.node).collect();
     let mut crown = Crown::default();
     for (x, seat) in visible.iter().zip(&seats) {
-        let dir = seat.ground.dir;
         // Working agents draw light from the dial.
-        let [x0, y0] = f.c;
-        let lean = ((seat.node[1] - y0) / (fh * 0.5)).clamp(-1.0, 1.0);
-        let a = lean * 1.05;
-        let from = [x0 + dir * f.r * 0.52 * a.cos(), y0 + f.r * 0.52 * a.sin()];
-        let to = [seat.node[0] - dir * (f.agent_r() + 4.0), seat.node[1]];
         if seat.working || x.id == current_id {
-            crown.spoke(from, to, seat.node, seat.working);
+            crown.spoke(seat, f.r * 0.52);
         }
         crown.grow(s, seat, &mut motion);
     }
@@ -571,7 +544,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     // Agents on the dial: press to select, hover for details.
-    let ar = f.agent_r();
     for (j, x) in visible.iter().enumerate() {
         let [px, py] = places[j];
         let selected = x.id == current_id;
@@ -656,28 +628,48 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.select(id.clone());
                 }),
         );
-        // Its name rides on the trunk, with its figures beneath.
-        let dir = seats[j].ground.dir;
-        let lw = f.trunk() - 2.0;
-        let near = px + dir * (ar + 13.0);
-        let (left, align) = if dir > 0.0 {
-            (near, rune::Align::Start)
+        // Its name keeps clear of the spine: beside an agent whose spine runs up or down, and
+        // otherwise above or below, on the side nearer the middle.
+        let (sin, cos) = seats[j].place[0].sin_cos();
+        let lw = if f.compact() { 78.0 } else { 104.0 };
+        let side = if cos >= 0.0 {
+            rune::Align::Start
         } else {
-            (near - lw, rune::Align::End)
+            rune::Align::End
+        };
+        let lines = if s.alerts.contains_key(&x.id) {
+            25.0
+        } else {
+            12.0
+        };
+        let level = if sin > 0.05 {
+            py - ar - 9.0 - lines
+        } else {
+            py + ar + 9.0
+        };
+        let near = |gap: f32| {
+            if cos >= 0.0 { px + gap } else { px - gap - lw }
+        };
+        let (left, top, align) = if cos.abs() < 0.45 {
+            (near(ar + 11.0), py - lines * 0.5, side)
+        } else if sin.abs() > 0.35 {
+            (near(-ar), level, side)
+        } else {
+            (px - lw * 0.5, level, rune::Align::Center)
         };
         let (name_c, words) = match s.alerts.get(&x.id) {
             Some(true) => (danger(), "FAILED".to_string()),
             Some(false) => (glow(), "FINISHED".to_string()),
-            None if lit => (glow(), resources),
-            None => (subtle(), resources),
+            // Figures are in the tooltip, and in the centre for the selected agent.
+            None => (if lit { glow() } else { subtle() }, String::new()),
         };
         let owner = x.id.clone();
         field = field.child(
             col()
                 .key(format!("name-{}", x.id))
-                .absolute(left, py - 17.0)
+                .absolute(left, top)
                 .w(lw)
-                .gap(8.0)
+                .gap(2.0)
                 .a11y_hidden()
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.select(owner.clone()))
@@ -692,13 +684,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     text(words)
                         .font(mono_font(if f.compact() { 8.0 } else { 9.0 }))
-                        .color(if s.alerts.contains_key(&x.id) {
-                            name_c
-                        } else if lit {
-                            ink()
-                        } else {
-                            subtle()
-                        })
+                        .color(name_c)
+                        .hidden(!s.alerts.contains_key(&x.id))
                         .align(align)
                         .truncate()
                         .w_full(),
@@ -785,7 +772,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .help("Open tasks and subagents")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .absolute(rx - rr * 0.5, ry - 20.0)
+                .absolute(rx - rr * 0.5, ry - 28.0)
                 .w(rr)
                 .items_center()
                 .gap(4.0)
@@ -801,6 +788,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     8.5,
                     state_color(&c.data.status),
                 ))
+                .child(
+                    text(usage(s, c).0)
+                        .font(mono_font(9.0))
+                        .color(ink())
+                        .hidden(rr < 80.0),
+                )
                 .child(micro_text(task_label, 8.0, subtle()))
                 .on_press(|s: &mut State| {
                     s.inspect = true;
@@ -902,33 +895,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
             .on_press(|s: &mut State| s.inspect = !s.inspect),
         );
-    let mut legend = row()
-        .w_full()
-        .px(20.0)
-        .pb(14.0)
-        .pt(4.0)
-        .gap(7.0)
-        .items_center();
-    for (name, c) in [
-        ("COMMAND", cream()),
-        ("WRITE", copper()),
-        ("READ", tan()),
-        ("FAILED", danger()),
-    ] {
-        let d = el().size(7.0, 7.0).radius(3.5).fill(c);
-        legend = legend
-            .child(d)
-            .child(micro_text(name, 8.5, subtle()).mr(8.0));
-    }
-    legend = legend.child(el().grow(1.0)).child(
-        micro_text("CPU %   ·   RAM     /     ARC   CONTEXT", 8.5, subtle()).hidden(fw <= 760.0),
-    );
-
     col()
         .key("orbit")
         .w_full()
         .h_full()
         .child(header)
         .child(field)
-        .child(legend)
 }

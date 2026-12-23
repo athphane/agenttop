@@ -937,24 +937,10 @@ fn footer(s: &State, slim: bool) -> El {
     let cpu = f.cpu.map_or("—".to_string(), |c| format!("{c:.1}% CPU"));
     let caption = |t: String| text(t.to_uppercase()).font(micro(9.0)).color(subtle());
     if s.orbit() {
-        return row()
-            .w_full()
-            .items_center()
-            .child(caption(format!(
-                "Local only   /   {procs} processes   /   {cpu}   /   {}",
-                fmt::mem(f.rss)
-            )))
-            .child(el().grow(1.0))
-            .child(caption(
-                if f.hosts.iter().any(|h| h.count > 1) {
-                    "* Shared CPU and RAM"
-                } else if slim {
-                    "CPU %  /  RAM"
-                } else {
-                    "Outer   Sessions     /     Inner   Actions"
-                }
-                .into(),
-            ));
+        return row().w_full().items_center().child(caption(format!(
+            "Local only   /   {procs} processes   /   {cpu}   /   {}",
+            fmt::mem(f.rss)
+        )));
     }
     row()
         .w_full()

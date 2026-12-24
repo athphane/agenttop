@@ -2,9 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::rc::Rc;
 
-use rune::{Color, Cursor, El, Shape, canvas_with, canvas_with_live, el, text};
+use rune::{Color, Cursor, El, Spring, canvas_with_live, el, text};
 
+use super::growth::{Disc, Growth, Light, Sight, Wire, trunk};
 use super::{Detail, State, icons, theme::*};
 use crate::sampler::{Frame, Host, Member, Session, is_launcher};
 
@@ -189,6 +191,8 @@ pub fn keys(order: &[String], trees: &HashMap<String, Vec<Node>>) -> Vec<String>
     out
 }
 
+/// Height of an agent's name with its load below.
+const NAME: f32 = 26.0;
 // Distances at scale 1.
 /// Between neighbours on a branch.
 const STEP: f32 = 46.0;
@@ -248,6 +252,23 @@ fn chance(key: &str, salt: u32) -> f32 {
     }
     h ^= h >> 15;
     (h.wrapping_mul(0x2c1b_3c6d) >> 8) as f32 / (1 << 24) as f32
+}
+
+/// `n` angles that divide an oval into parts of the same length, from the top and clockwise.
+fn spread(wide: f32, tall: f32, n: usize) -> Vec<f32> {
+    const FINE: usize = 360;
+    let angle = |i: usize| -FRAC_PI_2 + TAU * i as f32 / FINE as f32;
+    let at = |i: usize| [angle(i).cos() * wide, angle(i).sin() * tall];
+    let mut run = vec![0.0];
+    for i in 0..FINE {
+        run.push(run[i] + dist(at(i), at(i + 1)));
+    }
+    let whole = run[FINE];
+    let place = |j: usize| {
+        let want = whole * (j as f32 + 0.5) / n as f32;
+        angle(run.partition_point(|r| *r < want))
+    };
+    (0..n).map(place).collect()
 }
 
 /// Where an agent stands.
@@ -327,12 +348,14 @@ impl Garden {
         // Agents stand on an oval that follows the window's shape, near and far by turns.
         let near = dial + ar + 30.0 * k;
         let tall = (near + 8.0 * k).min(h * 0.5 - ar - 26.0);
-        let wide = (tall + (w - h).max(0.0) * 0.12)
-            .min(w * 0.5 - ar - 60.0)
+        // The more agents, the wider they stand. Room for a branch stays free at the sides.
+        let share = (0.13 + 0.018 * n as f32).min(0.34);
+        let wide = (tall + (w - h).max(0.0) * share)
+            .min(w * 0.5 - ar - 175.0 * k)
             .max(near);
+        let bearings = spread(wide, tall, n);
         for (i, id) in ids.iter().enumerate() {
-            let even = -FRAC_PI_2 + TAU * (i as f32 + 0.5) / n.max(1) as f32;
-            let a = even + (chance(id, 1) - 0.5) * 0.34 / (n as f32 / 4.0).max(1.0);
+            let a = bearings[i] + (chance(id, 1) - 0.5) * 0.3 / (n as f32 / 4.0).max(1.0);
             let far = if i % 2 == 0 { 0.0 } else { 36.0 * k } + chance(id, 2) * 10.0 * k;
             let at = [
                 c[0] + a.cos() * (wide + far),
@@ -372,15 +395,19 @@ impl Garden {
             let ([x, y], out, wide) = (self.hubs[i].at, self.hubs[i].out, names[i]);
             let side = |right: bool| {
                 let left = if right {
-                    x + ar + 11.0
+                    x + ar + 16.0
                 } else {
-                    x - ar - 11.0 - wide
+                    x - ar - 16.0 - wide
                 };
-                [left, y - 7.0, wide, 14.0]
+                [left, y - NAME * 0.5, wide, NAME]
             };
             let level = |below: bool| {
-                let top = if below { y + ar + 10.0 } else { y - ar - 24.0 };
-                [x - wide * 0.5, top, wide, 14.0]
+                let top = if below {
+                    y + ar + 14.0
+                } else {
+                    y - ar - 15.0 - NAME
+                };
+                [x - wide * 0.5, top, wide, NAME]
             };
             let mut sides = [
                 side(out[0] >= 0.0),
@@ -404,8 +431,8 @@ impl Garden {
                             && (o.name[2] == 0.0
                                 || (o.name[0] + o.name[2] + 6.0 < r[0])
                                 || (r[0] + r[2] + 6.0 < o.name[0])
-                                || (o.name[1] + 18.0 < r[1])
-                                || (r[1] + 18.0 < o.name[1]))
+                                || (o.name[1] + NAME + 4.0 < r[1])
+                                || (r[1] + NAME + 4.0 < o.name[1]))
                     })
             };
             self.hubs[i].name = *sides.iter().find(|r| free(r)).unwrap_or(&sides[0]);
@@ -548,7 +575,7 @@ impl Garden {
                     (ahead[0] * d[1] - ahead[1] * d[0]).atan2(ahead[0] * d[0] + ahead[1] * d[1])
                 };
                 let dir = toward(p, at);
-                let back = (1.0 - (dir[0] * hub.out[0] + dir[1] * hub.out[1])) * 0.55;
+                let back = (1.0 - (dir[0] * hub.out[0] + dir[1] * hub.out[1])) * 0.8;
                 // Lines pass through nodes without a kink where they can.
                 let kink = if from.is_some() {
                     angle(first).abs() * 0.3
@@ -592,9 +619,18 @@ impl Garden {
         let nodes = (0..self.hubs.len()).filter(others);
         let crowd = nodes
             .flat_map(|j| self.twigs[j].values())
-            .map(|t| (62.0 * self.k - dist(at, t.at)).max(0.0) / 30.0)
+            .map(|t| (84.0 * self.k - dist(at, t.at)).max(0.0) / 34.0)
             .sum::<f32>();
-        closer.min(3.0) + crowd
+        // A branch keeps some room around its own nodes as well, and stays off the names.
+        let mine = self.twigs[i].values();
+        let tight = mine
+            .map(|t| (44.0 * self.k - dist(at, t.at)).max(0.0) / 26.0)
+            .sum::<f32>();
+        let names = self.hubs.iter();
+        let words = names
+            .map(|h| (30.0 * self.k - within(h.name, at)).max(0.0) / 26.0)
+            .sum::<f32>();
+        closer.min(3.0) + crowd + tight + words
     }
 
     /// Whether a node of radius `r` fits at `at`, with a line to it from `p`.
@@ -668,7 +704,7 @@ impl Garden {
 }
 
 /// How far a point is from a rectangle.
-fn within([x, y, w, h]: [f32; 4], p: Point) -> f32 {
+pub fn within([x, y, w, h]: [f32; 4], p: Point) -> f32 {
     let dx = (x - p[0]).max(p[0] - x - w).max(0.0);
     let dy = (y - p[1]).max(p[1] - y - h).max(0.0);
     dx.hypot(dy)
@@ -738,8 +774,8 @@ struct Bead<'a> {
 }
 
 /// Which nodes to draw for an agent with room for `most`: subagents and work with the processes
-/// above it, then a few idle processes.
-fn choose(beads: &[Bead], most: usize) -> Vec<bool> {
+/// above it, then up to `idlers` idle processes.
+fn choose(beads: &[Bead], most: usize, idlers: usize) -> Vec<bool> {
     let mut shown = vec![false; beads.len()];
     let find = |key: &String| beads.iter().position(|b| &b.key == key);
     let mut order: Vec<usize> = (0..beads.len()).collect();
@@ -759,7 +795,7 @@ fn choose(beads: &[Bead], most: usize) -> Vec<bool> {
         line.retain(|i| !shown[*i]);
         let count = shown.iter().filter(|s| **s).count();
         if rank(&beads[i]) == 3 {
-            if idle >= IDLE || line.is_empty() {
+            if idle >= idlers || line.is_empty() {
                 continue;
             }
             idle += 1;
@@ -813,13 +849,8 @@ fn steps(count: usize) -> impl Iterator<Item = f32> {
     (0..=count).map(move |i| i as f32 / count as f32)
 }
 
-fn ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// The point a fraction `t` along evenly stepped points.
-fn along(points: &[[f32; 2]], t: f32) -> [f32; 2] {
+pub fn along(points: &[[f32; 2]], t: f32) -> [f32; 2] {
     let k = t.clamp(0.0, 1.0) * (points.len() - 1) as f32;
     let i = (k as usize).min(points.len() - 2);
     let (a, b, f) = (points[i], points[i + 1], k - i as f32);
@@ -834,37 +865,6 @@ fn memory(rss: u64) -> String {
     }
 }
 
-/// How brightly a line or node is drawn.
-#[derive(Clone, Copy, PartialEq)]
-enum Light {
-    /// Belongs to an agent that is not working.
-    Dim,
-    /// Belongs to a working agent.
-    Warm,
-    /// Leads to work, or is at work.
-    Lit,
-}
-
-struct Wire {
-    path: Vec<[f32; 2]>,
-    grown: f32,
-    light: Light,
-    /// Its place along the thread, so that light passes from one line to the next.
-    order: f32,
-    /// Whether small beads ride on it.
-    beads: bool,
-}
-
-/// A node on the thread.
-struct Disc {
-    at: [f32; 2],
-    r: f32,
-    light: Light,
-    /// Subagents are solid and processes are rings.
-    solid: bool,
-    grown: f32,
-}
-
 /// One agent as drawn.
 pub struct Seat<'a> {
     pub session: &'a Session,
@@ -877,8 +877,9 @@ pub struct Seat<'a> {
 /// All that agents have spawned, gathered so that one canvas draws it.
 #[derive(Default)]
 pub struct Crown {
-    wires: Vec<Wire>,
-    discs: Vec<Disc>,
+    /// Lines that light moves along, and the place of each along its branch, so that light
+    /// passes from one line to the next.
+    flows: Vec<(Rc<Vec<Point>>, f32)>,
     glows: Vec<El>,
     /// What can be hovered and pressed.
     spots: Vec<El>,
@@ -887,8 +888,16 @@ pub struct Crown {
 }
 
 impl Crown {
-    /// Adds one agent: its line from the dial, and branches for what it has spawned.
-    pub fn grow(&mut self, s: &State, garden: &mut Garden, seat: &Seat, motion: &mut Motion) {
+    /// Adds one agent: its line from the dial, and branches for what it has spawned. Returns how
+    /// far the agent itself has come.
+    pub fn grow(
+        &mut self,
+        s: &State,
+        garden: &mut Garden,
+        seat: &Seat,
+        motion: &mut Motion,
+        growth: &mut Growth,
+    ) -> Sight {
         let (x, i, ar) = (seat.session, seat.index, seat.r);
         let base = if seat.working {
             Light::Warm
@@ -903,7 +912,13 @@ impl Crown {
         // What the window has room for, shared between the agents.
         let area = garden.size[0] * garden.size[1] / (garden.k * garden.k);
         let most = (area / 9000.0) as usize / garden.ids.len().max(1);
-        let mut shown = choose(&beads, most.clamp(3, 14));
+        // Agents at rest leave their room to the others when there are many.
+        let (most, idlers) = if seat.working || garden.ids.len() <= 6 {
+            (most, IDLE)
+        } else {
+            (most.min(5), IDLE - 1)
+        };
+        let mut shown = choose(&beads, most.clamp(3, 14), idlers);
         let rest = format!("{}#more", x.id);
         let wanted = |shown: &[bool]| {
             let chosen = beads.iter().zip(shown).filter(|(_, s)| **s);
@@ -946,14 +961,29 @@ impl Crown {
         let stem = motion.glide(&format!("{}#stem", x.id), hub.bend);
         let root = motion.glide(&format!("{}#root", x.id), hub.root);
         let end = mix(seat.node, stem, (ar + 6.0) / dist(seat.node, stem).max(1.0));
-        self.wires.push(Wire {
-            path: rounded(&[root, stem, end], 16.0),
-            grown: 1.0,
-            light: if seat.working { Light::Lit } else { Light::Dim },
-            order: 0.0,
-            beads: true,
-        });
-        if seat.working {
+        let path = Rc::new(rounded(&[root, stem, end], 16.0));
+        let light = if seat.working { Light::Lit } else { Light::Dim };
+        let hub_key = trunk(&x.id);
+        let sight = growth.show(
+            &hub_key,
+            &x.id,
+            None,
+            Wire {
+                path: path.clone(),
+                light,
+                beads: true,
+            },
+            Disc {
+                at: seat.node,
+                r: ar,
+                light,
+                solid: false,
+                own: true,
+            },
+            None,
+        );
+        if seat.working && sight.still {
+            self.flows.push((path, 0.0));
             self.pings.push((seat.node, ar * 1.9));
         }
         let mut all: Vec<(&String, &Twig)> = twigs.iter().collect();
@@ -962,7 +992,6 @@ impl Crown {
             .iter()
             .map(|(key, t)| (*key, motion.glide(key, t.at)))
             .collect();
-        let stirred = s.stirred();
         for (key, t) in all {
             let at = places[key];
             let bend = motion.glide(&format!("{key}#bend"), t.bend);
@@ -970,109 +999,87 @@ impl Crown {
                 Some(f) => (places[f], twigs[f].r),
                 None => (seat.node, ar + 6.0),
             };
-            let grown = if s.sprouts.contains(key) {
-                // Growth runs outward.
-                ease((stirred - 0.1 * t.depth.min(4) as f32) / 0.55)
-            } else {
-                1.0
-            };
             let a = mix(from, bend, start / dist(from, bend).max(1.0));
             let b = mix(at, bend, t.r / dist(at, bend).max(1.0));
-            self.wires.push(Wire {
-                path: rounded(&[a, bend, b], 13.0),
-                grown,
-                light: tone(lit.contains(key)),
-                order: 1.0 + t.depth as f32,
-                beads: t.from.is_none(),
-            });
+            let path = Rc::new(rounded(&[a, bend, b], 13.0));
             let busy = hot(key);
-            if busy {
-                self.glows.push(super::orbit::bloom(
-                    at[0],
-                    at[1],
-                    t.r * 4.0,
-                    Color {
-                        a: 0.9 * grown,
-                        ..Color::srgb(0xffb52e)
-                    },
-                ));
-                if grown >= 1.0 {
-                    self.pings.push((at, t.r * 1.8));
-                }
-            }
             let bead = beads.iter().find(|b| &b.key == key);
-            self.discs.push(Disc {
-                at,
-                r: t.r,
-                light: tone(busy),
-                solid: bead.is_some_and(|b| b.node.agent),
-                grown,
-            });
+            let solid = bead.is_some_and(|b| b.node.agent);
+            let ink = ink_on(tone(busy), solid);
+            let light = tone(lit.contains(key));
+            let seen = growth.show(
+                key,
+                &x.id,
+                Some(t.from.as_ref().unwrap_or(&hub_key)),
+                Wire {
+                    path: path.clone(),
+                    light,
+                    beads: t.from.is_none(),
+                },
+                Disc {
+                    at,
+                    r: t.r,
+                    light: tone(busy),
+                    solid,
+                    own: false,
+                },
+                bead.map(|b| (glyph(b.node), ink)),
+            );
+            if light == Light::Lit && seen.still {
+                self.flows.push((path, 1.0 + t.depth as f32));
+            }
+            if seen.glows {
+                let tint = Color {
+                    a: 0.9,
+                    ..Color::srgb(0xffb52e)
+                };
+                let bloom = super::orbit::bloom(at[0], at[1], t.r * 4.0, tint);
+                self.glows.push(if seen.still {
+                    bloom
+                } else {
+                    bloom.live_opacity(&seen.glow)
+                });
+            }
+            if busy && seen.still {
+                self.pings.push((at, t.r * 1.8));
+            }
             if s.camera.close()
                 && let Some(b) = bead
             {
-                self.spots.push(caption(b, at, t.r, tone(busy)));
+                let words = caption(b, at, t.r, tone(busy));
+                self.spots.push(if seen.still {
+                    words
+                } else {
+                    words.live_opacity(&seen.fade)
+                });
             }
-            self.spots.push(match bead {
+            let node = match bead {
                 Some(b) => {
-                    let ink = ink_on(tone(busy), b.node.agent);
-                    let size = t.r * 1.26 * visible(grown);
-                    spot(s, x, b, at, t.r).child(rune::icon(glyph(b.node), size).color(ink))
+                    spot(s, x, b, at, t.r).child(rune::icon(glyph(b.node), t.r * 1.26).color(ink))
                 }
                 None => more(x, &hidden, at, t.r, tone(busy)),
+            };
+            self.spots.push(if seen.still {
+                node
+            } else {
+                node.live_scale(&seen.scale).live_opacity(&seen.fade)
             });
         }
+        sight
     }
 
     /// The gathered drawing: light behind, lines, moving light, discs, then what can be pressed.
-    pub fn finish(self, s: &State) -> Vec<El> {
+    pub fn finish(self, s: &State, growth: &Growth) -> Vec<El> {
         let Crown {
-            wires,
-            discs,
+            flows,
             glows,
             spots,
             pings,
         } = self;
-        let flows: Vec<_> = wires
-            .iter()
-            .filter(|w| w.light == Light::Lit && w.grown >= 1.0)
-            .map(|w| (w.path.clone(), w.order))
-            .collect();
         s.flowing.set(!flows.is_empty() || !pings.is_empty());
         let mut parts = glows;
-        parts.push(cover(canvas_with(move |_, _| {
-            let mut s = Shape::new();
-            for w in wires.iter().filter(|w| w.grown > 0.0) {
-                let path = if w.grown >= 1.0 {
-                    w.path.clone()
-                } else {
-                    let end = (w.grown * (w.path.len() - 1) as f32) as usize;
-                    let mut path = w.path[..=end].to_vec();
-                    path.push(along(&w.path, w.grown));
-                    path
-                };
-                let (tint, width, bright) = match w.light {
-                    Light::Lit => (0xffc65af0, 1.5, 1.0),
-                    Light::Warm => (0xf0bd7cb0, 1.0, 0.85),
-                    Light::Dim => (0xdba66c78, 0.85, 0.5),
-                };
-                if w.light == Light::Lit {
-                    s = s.stroke(path.clone(), 5.0, Color::srgba(0xffae3020));
-                }
-                s = s.stroke(path, width, Color::srgba(tint));
-                if w.beads && w.grown >= 1.0 {
-                    let bead = Color {
-                        a: bright,
-                        ..cream()
-                    };
-                    for (t, r) in [(0.42, 0.8), (0.5, 1.3), (0.58, 0.8)] {
-                        let [x, y] = along(&w.path, t);
-                        s = s.fill(circle(x, y, r, 8), bead);
-                    }
-                }
-            }
-            s
-        })));
+        let [below, above] = growth.paint();
+        parts.extend(below);
         if s.flowing.get() {
             let phase = s.flow.clone();
             parts.push(cover(canvas_with_live(&s.flow_rev, move |_, _, mut s| {
@@ -1103,41 +1110,21 @@ impl Crown {
                 s
             })));
         }
-        parts.push(cover(canvas_with(move |_, _| {
-            discs.iter().fold(Shape::new(), draw)
-        })));
+        parts.extend(above);
         parts.extend(spots);
         parts
     }
 }
 
-fn cover(canvas: El) -> El {
-    canvas.absolute(0.0, 0.0).w_full().h_full().a11y_hidden()
-}
-
-/// How much of a disc shows once its line has reached it.
-fn visible(grown: f32) -> f32 {
-    ((grown - 0.6) / 0.4).clamp(0.0, 1.0)
-}
-
-fn draw(s: Shape, d: &Disc) -> Shape {
-    let k = visible(d.grown);
-    if k <= 0.0 {
-        return s;
-    }
-    let ([x, y], r) = (d.at, d.r * k);
-    let (face, rim) = match (d.light, d.solid) {
-        (Light::Lit, _) => (0xf7b51eff, 0xffe6aaff),
-        (Light::Warm, true) => (0xf0dfc3ff, 0xfff6e2ff),
-        (Light::Warm, false) => (0x18100bff, 0xf3dfbef0),
-        (Light::Dim, true) => (0x8d7657ff, 0xa58c69ff),
-        (Light::Dim, false) => (0x15100cff, 0xc9a57ca0),
-    };
-    s.fill(circle(x, y, r, 32), Color::srgba(face)).stroke(
-        ring(x, y, r, 32),
-        1.1,
-        Color::srgba(rim),
-    )
+pub fn cover(canvas: El) -> El {
+    canvas
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .motion(Spring::NONE)
+        // Drawings that replace each other must not fade through one another.
+        .transition(rune::Transition::none())
+        .a11y_hidden()
 }
 
 /// What can be hovered and pressed on a disc.
@@ -1151,6 +1138,8 @@ fn button(key: String, at: [f32; 2], r: f32, words: String) -> El {
         .cursor(Cursor::Pointer)
         .absolute(at[0] - reach, at[1] - reach)
         .size(reach * 2.0, reach * 2.0)
+        .motion(Spring::NONE)
+        .transition(rune::Transition::none())
         .radius(reach)
         .border(1.5, Color::TRANSPARENT)
         .hover_border(cream())
@@ -1177,6 +1166,7 @@ fn caption(b: &Bead, [x, y]: Point, r: f32, light: Light) -> El {
         .key(format!("caption-{}", b.key))
         .absolute(x - WIDE / 2.0, y + r + 2.5)
         .w(WIDE)
+        .motion(Spring::NONE)
         .items_center()
         .a11y_hidden()
         .child(
@@ -1253,6 +1243,8 @@ pub struct Motion {
     last: HashMap<String, [f32; 2]>,
     next: HashMap<String, [f32; 2]>,
     t: f32,
+    /// Whether anything has yet to reach its place.
+    pub moving: bool,
     pub garden: Garden,
 }
 
@@ -1267,16 +1259,18 @@ impl Motion {
             self.last.clear();
         }
         // The inspector moved everything, and the stir for it starts with the next poll.
-        let t = if inspect == self.inspect {
-            (t / 0.65).min(1.0)
-        } else {
-            0.0
-        };
-        self.t = t * t * (3.0 - 2.0 * t);
+        let t = if inspect == self.inspect { t } else { 0.0 };
+        // Sets off at once and settles slowly, like a spring that does not swing.
+        let spring = |t: f32| 1.0 - (1.0 + 8.0 * t) * (-8.0 * t).exp();
+        self.t = (spring(t) / spring(1.0)).min(1.0);
+        self.moving = false;
     }
     pub fn glide(&mut self, key: &str, to: [f32; 2]) -> [f32; 2] {
         let at = match self.from.get(key) {
-            Some(from) => [0, 1].map(|k| from[k] + (to[k] - from[k]) * self.t),
+            Some(from) => {
+                self.moving |= self.t < 1.0 && dist(*from, to) > 0.01;
+                [0, 1].map(|k| from[k] + (to[k] - from[k]) * self.t)
+            }
             None => to,
         };
         self.next.insert(key.to_string(), at);
@@ -1445,7 +1439,7 @@ mod tests {
         nodes.push(node("worker", 0.0, true));
         let mut beads = Vec::new();
         flatten(&nodes, "id", &[], &mut beads);
-        let shown = choose(&beads, 9);
+        let shown = choose(&beads, 9, IDLE);
         let names: Vec<&str> = beads
             .iter()
             .zip(&shown)
@@ -1456,7 +1450,7 @@ mod tests {
             names,
             ["idle0", "idle1", "idle2", "bash", "cargo", "worker"]
         );
-        assert!(choose(&[], 7).is_empty());
+        assert!(choose(&[], 7, IDLE).is_empty());
         let turns = rounded(&[[0.0, 0.0], [50.0, 0.0], [50.0, 80.0]], 20.0);
         assert!(turns.windows(2).all(|w| dist(w[0], w[1]) < 5.0));
     }

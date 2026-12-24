@@ -8,7 +8,8 @@ use crate::sampler::Session;
 use crate::sampler::log::Action;
 
 use super::State;
-use super::spawned::{Crown, Seat};
+use super::growth::Sight;
+use super::spawned::{Crown, Seat, cover, within};
 use super::theme::*;
 
 const SLOTS: usize = 48;
@@ -100,6 +101,8 @@ pub fn bloom(x: f32, y: f32, r: f32, tint: Color) -> El {
     };
     el().absolute(x - r, y - r)
         .size(2.0 * r, 2.0 * r)
+        .motion(Spring::NONE)
+        .transition(rune::Transition::none())
         .radial_gradient(
             [0.5, 0.5],
             [r, r],
@@ -177,25 +180,30 @@ fn agent_mark(agent: &str) -> String {
     }
 }
 
+/// CPU and memory of an agent with everything it has started. A star marks a process that several
+/// agents share.
+fn load(s: &State, x: &Session) -> Option<(String, String)> {
+    let host = s.host_of(x.pid)?;
+    let shared = if host.count > 1 { "*" } else { "" };
+    let cpu = if s.frame.cpu.is_none() {
+        "—".to_string()
+    } else if host.cpu >= 10.0 {
+        format!("{:.0}%", host.cpu)
+    } else {
+        format!("{:.1}%", host.cpu)
+    };
+    let memory = if host.rss >= 1000 << 20 {
+        format!("{:.1}G", host.rss as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{}M", host.rss >> 20)
+    };
+    Some((cpu, format!("{memory}{shared}")))
+}
+
 fn usage(s: &State, x: &Session) -> (String, String) {
-    let resources = s.host_of(x.pid).map_or_else(
+    let resources = load(s, x).map_or_else(
         || "—   ·   —".into(),
-        |host| {
-            let shared = if host.count > 1 { "*" } else { "" };
-            let cpu = if s.frame.cpu.is_none() {
-                "—".to_string()
-            } else if host.cpu >= 10.0 {
-                format!("{:.0}%", host.cpu)
-            } else {
-                format!("{:.1}%", host.cpu)
-            };
-            let memory = if host.rss >= 1000 << 20 {
-                format!("{:.1}G", host.rss as f64 / (1u64 << 30) as f64)
-            } else {
-                format!("{}M", host.rss >> 20)
-            };
-            format!("{cpu}  ·  {memory}{shared}")
-        },
+        |(cpu, memory)| format!("{cpu}  ·  {memory}"),
     );
     let usage = match (x.data.context, x.data.limit) {
         (Some(ctx), Some(limit)) if limit > 0 => {
@@ -358,6 +366,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let mut motion = s.motion.borrow_mut();
     motion.begin(s.stirs, s.inspect, t);
+    let mut growth = s.growth.borrow_mut();
+    growth.begin(s.clock, cx.is_reduced_motion());
     f.c = motion.glide("core", f.c);
     f.r = motion.glide("core-radius", [f.r, 0.0])[0];
     let ar = f.agent_r();
@@ -366,7 +376,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let name_size = if f.compact() { 8.5 } else { 9.5 };
     let names: Vec<f32> = visible
         .iter()
-        .map(|x| (project_name(x).chars().count() as f32 * name_size * 0.76 + 3.0).min(118.0))
+        .map(|x| {
+            (project_name(x).chars().count() as f32 * name_size * 0.76 + 3.0).clamp(78.0, 118.0)
+        })
         .collect();
     let ids: Vec<&str> = visible.iter().map(|x| x.id.as_str()).collect();
     let mut garden = std::mem::take(&mut motion.garden);
@@ -384,17 +396,31 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .collect();
     let places: Vec<[f32; 2]> = seats.iter().map(|seat| seat.node).collect();
     let mut crown = Crown::default();
-    for seat in &seats {
-        crown.grow(s, &mut garden, seat, &mut motion);
-    }
+    let sights: Vec<Sight> = seats
+        .iter()
+        .map(|seat| crown.grow(s, &mut garden, seat, &mut motion, &mut growth))
+        .collect();
+    // Agents on another page have not gone.
+    growth.end(|id| s.order.iter().any(|k| k == id) && !ids.contains(&id));
+    let open: Vec<f32> = sights.iter().map(|x| x.open).collect();
     let rims: Vec<[f32; 2]> = garden
         .hubs
         .iter()
         .zip(visible)
         .map(|(h, x)| motion.glide(&format!("rim-{}", x.id), [h.bearing, h.half]))
         .collect();
-    let labels: Vec<[f32; 4]> = garden.hubs.iter().map(|h| h.name).collect();
-    let hubs: Vec<[f32; 2]> = garden.hubs.iter().map(|h| h.at).collect();
+    // Names move with their agent, and glide when they change sides.
+    let labels: Vec<[f32; 3]> = garden
+        .hubs
+        .iter()
+        .zip(&seats)
+        .map(|(h, seat)| {
+            let [left, top, wide, _] = h.name;
+            let off = [left - h.at[0], top - h.at[1]];
+            let off = motion.glide(&format!("name-{}", seat.session.id), off);
+            [seat.node[0] + off[0], seat.node[1] + off[1], wide]
+        })
+        .collect();
     motion.garden = garden;
     motion.end();
     drop(motion);
@@ -446,7 +472,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // The rim: one part for each agent, lit while it works.
         for (j, [bearing, half]) in rims.iter().enumerate() {
             let (working, selected) = agents[j];
-            let half = (half - 0.022).max(0.02);
+            let half = (half * open[j].min(1.0) - 0.022).max(0.02);
             let path = |r: f32| arc(rx, ry, r, bearing - half, bearing + half, 48);
             let tint = match (flags[j], selected, working) {
                 (Some(true), ..) => danger(),
@@ -462,6 +488,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let ar = f.agent_r();
         for (j, (_, selected)) in agents.iter().enumerate() {
             let [x, y] = at[j];
+            // Rings open with their agent.
+            let ar = ar * open[j];
+            if open[j] < 0.2 {
+                continue;
+            }
             if *selected {
                 s = s.stroke(ring(x, y, ar + 3.0, 32), 1.2, glow());
                 s = s.stroke(ring(x, y, ar + 12.0, 36), 1.0, Color::srgba(0xf5b83d60));
@@ -529,11 +560,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         }
         s
-    })
-    .absolute(0.0, 0.0)
-    .w_full()
-    .h_full()
-    .a11y_hidden();
+    });
+    let dial = cover(dial);
 
     let [cx, cy] = f.ring_c();
     let rr = f.ring_r();
@@ -550,7 +578,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     for (i, (lit, selected)) in agents_glow.iter().enumerate() {
         let [x, y] = places[i];
         let r = f.agent_r();
-        glows = glows.child(bloom(
+        let halo = bloom(
             x,
             y,
             3.8 * r,
@@ -561,8 +589,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             } else {
                 0xe2933c52
             }),
-        ));
-        if *selected {
+        );
+        glows = glows.child(if sights[i].still {
+            halo
+        } else {
+            halo.live_opacity(&sights[i].fade)
+        });
+        if *selected && sights[i].still {
             glows = glows.child(bloom(x, y, 3.3 * r, cream()).live_opacity(&s.flash));
         }
     }
@@ -611,7 +644,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .live_offset(pan)
         .live_scale(zoom)
         .child(glows)
-        .children(crown.finish(s))
+        .children(crown.finish(s, &growth))
         .child(dial);
 
     let [rx, ry] = f.ring_c();
@@ -647,63 +680,72 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ""
             }
         });
-        world = world.child(
-            col()
-                .key(format!("agent-{}", x.id))
-                .role("button")
-                .label(format!(
-                    "{project}, {} {}, CPU / RAM {resources}{group}, {usage}",
-                    x.agent, x.data.status
-                ))
-                .help(format!(
-                    "{project}\n{} · {} · {age}\nCPU / RAM  {resources}{group} · {usage}\n{}",
-                    x.agent,
-                    x.data.status,
-                    if x.data.model.is_empty() {
-                        "—"
-                    } else {
-                        &x.data.model
-                    }
-                ))
-                .a11y_selected(selected)
-                .focusable(true)
-                .absolute(px - ar, py - ar)
-                .size(ar * 2.0, ar * 2.0)
-                .radius(ar)
-                .fill(Color::srgb(match (selected, lit) {
-                    (true, _) => 0xfff1d6,
-                    (_, true) => 0xf7b51e,
-                    _ => 0x18100b,
-                }))
-                .border(
-                    1.3,
-                    if lit {
-                        Color::srgb(0xffecc4)
-                    } else {
-                        Color::srgba(0xe2c094c0)
-                    },
-                )
-                .scale(if selected { 1.08 } else { 1.0 })
-                .motion(Spring::new(0.38, 0.06))
-                .center()
-                .hover_scale(1.15)
-                .cursor(Cursor::Pointer)
-                .child(
-                    text(agent_mark(&x.agent))
-                        .font(mono_font(ar * 0.68))
-                        .color(if lit { Color::srgb(0x2a1a0c) } else { cream() }),
-                )
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    tx.blur();
-                    if s.selected_session().is_some_and(|x| x.id == id) {
-                        s.toggle_tree();
-                    }
-                    s.select(id.clone());
-                }),
-        );
-        // Its name moves with it.
-        let [left, top, lw, _] = labels[j];
-        let (left, top) = (left + px - hubs[j][0], top + py - hubs[j][1]);
+        let hub = col()
+            .role("button")
+            .label(format!(
+                "{project}, {} {}, CPU / RAM {resources}{group}, {usage}",
+                x.agent, x.data.status
+            ))
+            .help(format!(
+                "{project}\n{} · {} · {age}\nCPU / RAM  {resources}{group} · {usage}\n{}",
+                x.agent,
+                x.data.status,
+                if x.data.model.is_empty() {
+                    "—"
+                } else {
+                    &x.data.model
+                }
+            ))
+            .a11y_selected(selected)
+            .focusable(true)
+            .absolute(0.0, 0.0)
+            .size(ar * 2.0, ar * 2.0)
+            .radius(ar)
+            .fill(Color::srgb(match (selected, lit) {
+                (true, _) => 0xfff1d6,
+                (_, true) => 0xf7b51e,
+                _ => 0x18100b,
+            }))
+            .border(
+                1.3,
+                if lit {
+                    Color::srgb(0xffecc4)
+                } else {
+                    Color::srgba(0xe2c094c0)
+                },
+            )
+            .scale(if selected { 1.08 } else { 1.0 })
+            .motion(Spring::new(0.38, 0.06))
+            .center()
+            .hover_scale(1.15)
+            .cursor(Cursor::Pointer)
+            .child(
+                text(agent_mark(&x.agent))
+                    .font(mono_font(ar * 0.68))
+                    .color(if lit { Color::srgb(0x2a1a0c) } else { cream() }),
+            )
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                tx.blur();
+                if s.selected_session().is_some_and(|x| x.id == id) {
+                    s.toggle_tree();
+                }
+                s.select(id.clone());
+            });
+        // It opens within a frame of its own, for its size says whether it is selected.
+        let sight = &sights[j];
+        let frame = el()
+            .key(format!("agent-{}", x.id))
+            .absolute(px - ar, py - ar)
+            .size(ar * 2.0, ar * 2.0)
+            .motion(Spring::NONE)
+            .transition(rune::Transition::none())
+            .child(hub);
+        world = world.child(if sight.still {
+            frame
+        } else {
+            frame.live_scale(&sight.scale).live_opacity(&sight.fade)
+        });
+        let [left, top, lw] = labels[j];
         let align = if left > px {
             rune::Align::Start
         } else if left + lw < px {
@@ -711,40 +753,65 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             rune::Align::Center
         };
-        let (name_c, words) = match s.alerts.get(&x.id) {
-            Some(true) => (danger(), "FAILED".to_string()),
-            Some(false) => (glow(), "FINISHED".to_string()),
-            // Figures are in the tooltip, and in the centre for the selected agent.
-            None => (if lit { glow() } else { subtle() }, String::new()),
+        let (name_c, ended) = match s.alerts.get(&x.id) {
+            Some(true) => (danger(), Some("FAILED")),
+            Some(false) => (glow(), Some("FINISHED")),
+            None => (if lit { glow() } else { subtle() }, None),
         };
+        // Its load, brighter while it is at work. How it ended comes first.
+        let figure = |words: String, color: Color| {
+            text(words)
+                .font(mono_font(if f.compact() { 8.5 } else { 9.5 }))
+                .color(color)
+                .motion(Spring::NONE)
+        };
+        let mut figures = row().motion(Spring::NONE).gap(7.0);
+        let load = load(s, x);
+        if let Some(words) = ended {
+            figures = figures.child(figure(words.into(), name_c));
+        } else if let Some((cpu, _)) = &load {
+            let hot = s.host_of(x.pid).is_some_and(|h| h.cpu >= 10.0);
+            figures = figures.child(figure(cpu.clone(), if hot { glow() } else { subtle() }));
+        }
+        if let Some((_, memory)) = load {
+            figures = figures.child(figure(memory, if lit { cream() } else { subtle() }));
+        }
         let owner = x.id.clone();
-        world = world.child(
-            col()
-                .key(format!("name-{}", x.id))
-                .absolute(left, top)
-                .w(lw)
-                .gap(2.0)
-                .a11y_hidden()
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| s.select(owner.clone()))
-                .child(
-                    text(project.to_uppercase())
-                        .font(micro(name_size))
-                        .color(name_c)
-                        .align(align)
-                        .truncate()
-                        .w_full(),
-                )
-                .child(
-                    text(words)
-                        .font(mono_font(if f.compact() { 8.0 } else { 9.0 }))
-                        .color(name_c)
-                        .hidden(!s.alerts.contains_key(&x.id))
-                        .align(align)
-                        .truncate()
-                        .w_full(),
-                ),
-        );
+        let name = col()
+            .key(format!("name-{}", x.id))
+            .absolute(left, top)
+            .w(lw)
+            .motion(Spring::NONE)
+            .gap(2.0)
+            .a11y_hidden()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.select(owner.clone()))
+            // It passes out of sight behind its agent.
+            .opacity(
+                ((within([left, top, lw, 26.0], [px, py]) - ar * 0.7) / (ar * 0.6)).clamp(0.0, 1.0),
+            )
+            .child(
+                text(project.to_uppercase())
+                    .font(micro(name_size))
+                    .color(name_c)
+                    .align(align)
+                    .truncate()
+                    .w_full(),
+            )
+            .child(
+                match align {
+                    rune::Align::Start => col().items_start(),
+                    rune::Align::End => col().items_end(),
+                    _ => col().items_center(),
+                }
+                .w_full()
+                .child(figures),
+            );
+        world = world.child(if sight.still {
+            name
+        } else {
+            name.live_opacity(&sight.fade)
+        });
     }
 
     if let Some(c) = current {

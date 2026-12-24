@@ -4,6 +4,7 @@ mod backdrop;
 mod camera;
 mod demo;
 mod fmt;
+mod growth;
 mod icons;
 mod inspector;
 mod monitor;
@@ -92,10 +93,11 @@ pub struct State {
     pub flow: rune::Live<f32>,
     pub flow_rev: rune::LiveRev,
     flow_tick: f64,
+    move_tick: f64,
     /// What each session has spawned.
     pub trees: std::collections::HashMap<String, Vec<spawned::Node>>,
-    /// Keys of branches that have just appeared.
-    pub sprouts: std::collections::HashSet<String>,
+    /// Agents and branches that come and go.
+    pub growth: std::cell::RefCell<growth::Growth>,
     /// Counts the times agents and branches have had to make room, and how far that has got.
     pub stirs: u64,
     stir: Stir,
@@ -124,6 +126,9 @@ enum Stir {
 
 const STIR_SECONDS: f64 = 0.9;
 const FLOW_TICK: f64 = 1.0 / 30.0;
+/// The least time between two steps of a movement. Fast displays show every second or third frame,
+/// which looks as smooth and takes half the work.
+const MOVE_TICK: f64 = 1.0 / 90.0;
 
 impl State {
     /// How far agents and branches have settled, from 0 to 1.
@@ -203,8 +208,9 @@ impl State {
             flow: rune::Live::new(0.0),
             flow_rev: rune::LiveRev::new(),
             flow_tick: 0.0,
+            move_tick: 0.0,
             trees: Default::default(),
-            sprouts: Default::default(),
+            growth: Default::default(),
             stirs: 0,
             stir: Stir::Done,
             moved: false,
@@ -267,8 +273,6 @@ impl State {
         self.trees = spawned::trees(&self.frame);
         let after = spawned::keys(&self.order, &self.trees);
         if before.0 != self.order || before.1 != after {
-            let old: std::collections::HashSet<String> = before.1.into_iter().collect();
-            self.sprouts = after.into_iter().filter(|k| !old.contains(k)).collect();
             self.stir(false);
         }
     }
@@ -378,8 +382,6 @@ impl State {
             self.pulse_until = self.clock + PULSE_SECONDS;
         }
         if self.orbit() && self.selected_session().is_some_and(|x| x.id != key) {
-            // A change of selection must not grow the same branches twice.
-            self.sprouts.clear();
             self.stir(true);
             self.follow = self.camera.moved();
         }
@@ -557,6 +559,7 @@ const PULSE_SECONDS: f64 = 0.65;
 
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let mut wake: f64 = 1.0;
 
     s.clock = clock;
     if let Some(rx) = &s.rx {
@@ -589,6 +592,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         && let Some(frame) = s.incoming.clone()
     {
         s.show(frame);
+        // The view may find something that comes, goes or lights up.
+        wake = 1.0 / 60.0;
     }
     if s.connected && !s.demo && clock - s.last_frame > 5.0 && s.problem.is_empty() {
         s.problem = "Waiting for fresh data".into();
@@ -598,7 +603,6 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.copied_until = 0.0;
         changed = true;
     }
-    let mut wake: f64 = 1.0;
     if s.inspected != s.inspect {
         s.inspected = s.inspect;
         s.stir(true);
@@ -616,16 +620,34 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         }
         Stir::Since(at) if clock - at >= STIR_SECONDS => {
             s.stir = Stir::Done;
-            s.sprouts.clear();
             changed = true;
         }
         _ => {}
     }
+    let step = clock - s.move_tick;
     if s.orbit() && s.stir != Stir::Done {
-        // A process that comes or goes moves little, and does so often.
-        let rate = if s.moved { 60.0 } else { 30.0 };
-        changed = true;
-        wake = 1.0 / rate;
+        // Most processes come and go without moving anything else, and then the view can rest.
+        wake = 1.0 / 60.0;
+        if s.moved || s.motion.borrow().moving {
+            if step >= MOVE_TICK {
+                s.move_tick = clock;
+                changed = true;
+            }
+            wake = 0.0;
+        }
+    }
+    if s.orbit() {
+        let growth = s.growth.get_mut();
+        if growth.busy() {
+            // A change of light alone needs fewer steps.
+            let moving = growth.moving();
+            if step >= if moving { MOVE_TICK } else { FLOW_TICK } {
+                s.move_tick = clock;
+                changed |= growth.arriving() | growth.tick(clock);
+            }
+            // Movement keeps in step with the display.
+            wake = wake.min(if moving { 0.0 } else { FLOW_TICK });
+        }
     }
     // Light moves along busy branches by repainting one small canvas, not the view.
     if s.orbit() && !s.paused && s.flowing.get() {
@@ -651,7 +673,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             s.flash.set(0.0);
         }
     }
-    tx.wake_after(Duration::from_secs_f64(wake.max(0.001)));
+    tx.wake_after(Duration::from_secs_f64(wake.max(0.0)));
     changed
 }
 
@@ -1042,6 +1064,29 @@ pub fn run() {
                 }
                 s.show(Arc::new(frame));
             }),
+            // Resuming shows an agent and processes that came, and others that went.
+            ("churn", |s| {
+                demo_scene(s);
+                let mut frame = (*s.frame).clone();
+                frame.sessions.remove(0);
+                let mut agent = frame.sessions[1].clone();
+                (agent.id, agent.project) = ("new".into(), "newcomer".into());
+                frame.sessions.push(agent);
+                let host = |pid: u32| frame.hosts.iter().position(|h| h.pid == pid);
+                let (open, idle) = (frame.sessions[0].pid, frame.sessions[2].pid);
+                if let (Some(open), Some(idle)) = (host(open), host(idle)) {
+                    frame.hosts[open].members.truncate(2);
+                    frame.hosts[idle].members.push(crate::sampler::Member {
+                        pid: 9,
+                        depth: 1,
+                        name: "git".into(),
+                        cpu: 9.0,
+                        ..Default::default()
+                    });
+                }
+                s.paused = true;
+                s.incoming = Some(Arc::new(frame));
+            }),
             ("tree", |s| {
                 demo_scene(s);
                 s.inspect = true;
@@ -1133,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_process_sprouts_on_any_agent() {
+    fn a_new_process_on_any_agent_makes_room() {
         let mut s = State::new();
         let mut f = demo::frames().pop().unwrap();
         s.show(Arc::new(f.clone()));
@@ -1149,10 +1194,6 @@ mod tests {
         });
         s.show(Arc::new(f.clone()));
         assert_eq!(s.stirred(), 0.0);
-        assert_eq!(
-            s.sprouts.iter().collect::<Vec<_>>(),
-            [&format!("{}/git", f.sessions[3].id)]
-        );
     }
 
     #[test]

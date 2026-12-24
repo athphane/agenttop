@@ -298,6 +298,12 @@ pub struct Garden {
 }
 
 impl Garden {
+    /// Where an agent stands, if it is on this page.
+    pub fn place(&self, id: &str) -> Option<Point> {
+        let i = self.ids.iter().position(|k| k == id)?;
+        self.hubs.get(i).map(|h| h.at)
+    }
+
     /// Sets out the agents again if the window or the list of agents has changed. `names` are the
     /// widths of their names.
     pub fn plan(&mut self, size: [f32; 2], dial: f32, ar: f32, ids: &[&str], names: &[f32]) {
@@ -1098,6 +1104,11 @@ impl Crown {
                 glyph: bead.map(|b| glyph(b.node)),
                 grown,
             });
+            if s.camera.close()
+                && let Some(b) = bead
+            {
+                self.spots.push(caption(b, at, t.r, tone(busy)));
+            }
             self.spots.push(match bead {
                 Some(b) => spot(s, x, b, at, t.r),
                 None => more(x, &hidden, at, t.r, tone(busy)),
@@ -1252,6 +1263,32 @@ fn ink_on(light: Light, solid: bool) -> Color {
         (Light::Warm, false) => cream(),
         (Light::Dim, false) => Color::srgba(0xdcbf96b8),
     }
+}
+
+/// A node's name, for when the camera is near enough to read it.
+fn caption(b: &Bead, [x, y]: Point, r: f32, light: Light) -> El {
+    const WIDE: f32 = 52.0;
+    let color = match light {
+        Light::Lit => glow(),
+        Light::Warm => cream(),
+        Light::Dim => tan(),
+    };
+    rune::col()
+        .key(format!("caption-{}", b.key))
+        .absolute(x - WIDE / 2.0, y + r + 2.5)
+        .w(WIDE)
+        .items_center()
+        .a11y_hidden()
+        .child(
+            text(b.node.name.clone())
+                .font(mono_font(5.0))
+                .color(color)
+                .max_w(WIDE)
+                .px(2.0)
+                .radius(2.0)
+                .fill(Color::srgba(0x120d0ac0))
+                .truncate(),
+        )
 }
 
 /// The words behind a node, which opens what it stands for.

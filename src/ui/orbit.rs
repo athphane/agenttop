@@ -244,6 +244,92 @@ fn alerts(s: &State) -> El {
         })
 }
 
+/// The window onto the field. The wheel or a pinch zooms at the pointer, a drag moves the field,
+/// and a double click shows all of it.
+fn viewport(s: &State, world: El) -> El {
+    // The view is built again only when names come or go, or the edges change.
+    fn zoom(s: &mut State, tx: &mut rune::Tx, factor: f32, at: [f32; 2]) -> bool {
+        if !s.camera.zoom(factor, Some(at)) {
+            tx.live_only();
+        }
+        true
+    }
+    let step = |key: &'static str, glyph: &'static str, words: &'static str, factor: f32| {
+        el().key(key)
+            .role("button")
+            .label(words)
+            .help(words)
+            .size(26.0, 26.0)
+            .center()
+            .radius(13.0)
+            .hover_fill(hover_bg())
+            .cursor(Cursor::Pointer)
+            .child(text(glyph).font(sans(15.0, 400.0)).color(accent()))
+            .on_press(move |s: &mut State| _ = s.camera.zoom(factor, None))
+    };
+    let controls = row()
+        .key("zoom")
+        .pin(None, None, Some(18.0), Some(10.0))
+        .items_center()
+        .gap(2.0)
+        .radius(13.0)
+        .fill(Color::srgba(0x120d0ab0))
+        .child(step("zoom-out", "−", "Zoom out  (-)", 0.8))
+        .child(
+            el().key("zoom-all")
+                .role("button")
+                .label("Show everything")
+                .help("Show everything  (0)")
+                .size(46.0, 26.0)
+                .center()
+                .radius(13.0)
+                .hover_fill(hover_bg())
+                .cursor(Cursor::Pointer)
+                .child(
+                    text(s.camera.caption.get().to_string())
+                        .font(micro(9.0))
+                        .color(muted())
+                        .w_full()
+                        .align(rune::Align::Center)
+                        .live_text(&s.camera.caption),
+                )
+                .on_press(|s: &mut State| s.camera.reset()),
+        )
+        .child(step("zoom-in", "+", "Zoom in  (+)", 1.25));
+    el().key("orbit-field")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .on_wheel(|s: &mut State, e: rune::WheelEvent, tx| {
+            zoom(s, tx, (e.dy * 0.0022).clamp(-0.5, 0.5).exp(), [e.x, e.y])
+        })
+        .on_magnify(|s: &mut State, e: rune::MagnifyEvent, tx| {
+            zoom(s, tx, (1.0 + e.delta).max(0.2), [e.x, e.y])
+        })
+        .on_drag(|s: &mut State, d: &mut rune::Drag, tx| match d.phase {
+            rune::Phase::Down if d.clicks == 2 => s.camera.reset(),
+            rune::Phase::Down => {
+                s.camera.hold();
+                tx.live_only();
+            }
+            _ => {
+                let moved = d.clicks < 2 && (d.dx, d.dy) != (0.0, 0.0);
+                if !(moved && s.camera.drag(d.dx, d.dy)) {
+                    tx.live_only();
+                }
+            }
+        })
+        .child(
+            // What runs out of the window fades away.
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .clip_soft(if s.camera.moved() { 44.0 } else { 7.0 })
+                .child(world),
+        )
+        .child(controls)
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sessions = &s.frame.sessions;
     let now = s.frame.at;
@@ -515,19 +601,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ));
     }
 
-    let mut field = el()
-        .key("orbit-field")
+    s.camera.field.set([fw, fh]);
+    let (pan, zoom) = s.camera.bindings();
+    let mut world = el()
+        .key("world")
+        .absolute(0.0, 0.0)
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .clip_soft(7.0)
+        .h_full()
+        .live_offset(pan)
+        .live_scale(zoom)
         .child(glows)
         .children(crown.finish(s))
         .child(dial);
 
     let [rx, ry] = f.ring_c();
     if n == 0 {
-        field = field.child(
+        world = world.child(
             col()
                 .absolute(0.0, fh / 2.0 - 18.0)
                 .w_full()
@@ -558,7 +647,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ""
             }
         });
-        field = field.child(
+        world = world.child(
             col()
                 .key(format!("agent-{}", x.id))
                 .role("button")
@@ -629,7 +718,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             None => (if lit { glow() } else { subtle() }, String::new()),
         };
         let owner = x.id.clone();
-        field = field.child(
+        world = world.child(
             col()
                 .key(format!("name-{}", x.id))
                 .absolute(left, top)
@@ -674,7 +763,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 Kind::Failed => "!",
             };
             let node_key = key.clone();
-            field = field.child(
+            world = world.child(
                 el().key(format!("node-{}-{key}", c.id))
                     .transition(rune::Transition::scale(0.78).combined(rune::Transition::opacity()))
                     .enter_delay(0.14 * i as f32 / count as f32)
@@ -731,7 +820,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             format!("{}/{} TASKS", c.data.done(), c.data.tasks.len())
         };
-        field = field.child(
+        world = world.child(
             col()
                 .key("core-detail")
                 .role("button")
@@ -768,6 +857,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }),
         );
     }
+    let field = viewport(s, world);
     let working = sessions
         .iter()
         .filter(|x| x.data.status == "Working")

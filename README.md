@@ -14,6 +14,8 @@ Agenttop is a desktop monitor for local AI coding agents on Linux, Windows and m
 
 Every agent has its own part of the ring, lit while it works, and a cluster of branches that grows from it. Solid discs are subagents, rings are processes, and an icon shows what each one does. Subprocesses branch from the process that started them. Working subagents and processes that use at least 1% of a core light up, and light moves outward along the lines to them. Subagents and busy processes always come first; each agent shows a few idle helpers and counts the rest in one disc. Nodes keep their places while others come and go. Hover any disc for its name, the processes above it, its status, CPU and memory. Repeats of one tool share a disc, and helpers are named after the tool they run rather than `node` or `cmd`. Click a disc to open its agent's full tree, or a linked subagent to select it.
 
+Turn the wheel or pinch to zoom at the pointer, up to 400%. Drag an empty part to move around. From 170%, every small disc shows its name. Double-click an empty part, press **0** or click the percentage to see everything again. **+** and **-** also zoom. When you are zoomed in and select another agent, the view moves to it.
+
 An agent that stops working keeps a bright ring, marked **Finished** or **Failed**, until you open it. The badge beside the agent count opens the next one, failures first.
 
 **Details** toggles the inspector and **Esc** closes it when a text field is not focused.

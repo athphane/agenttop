@@ -45,7 +45,7 @@ fn bokeh(w: f32, h: f32) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .blur(19.0),
+        .blur((w.min(h) * 0.075).clamp(40.0, 90.0)),
     )
     .cache()
 }

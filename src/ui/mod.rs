@@ -1,6 +1,7 @@
 //! The Agenttop window, drawn with Rune.
 
 mod backdrop;
+mod camera;
 mod demo;
 mod fmt;
 mod inspector;
@@ -100,6 +101,9 @@ pub struct State {
     /// Whether the user caused the stir.
     moved: bool,
     pub motion: std::cell::RefCell<spawned::Motion>,
+    pub camera: camera::Camera,
+    /// Whether the camera has yet to move to the selected agent.
+    follow: bool,
     /// Whether the inspector was open at the last poll.
     inspected: bool,
     /// Agents that stopped working and have not been opened since; true if they failed.
@@ -204,6 +208,8 @@ impl State {
             stir: Stir::Done,
             moved: false,
             motion: Default::default(),
+            camera: camera::Camera::new(),
+            follow: false,
             inspected: false,
             alerts: Default::default(),
             pulse_until: 0.0,
@@ -374,6 +380,7 @@ impl State {
             // A change of selection must not grow the same branches twice.
             self.sprouts.clear();
             self.stir(true);
+            self.follow = self.camera.moved();
         }
         self.alerts.remove(&key);
         self.selection = key;
@@ -597,6 +604,15 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     }
     match s.stir {
         Stir::Pending => s.stir = Stir::Since(clock),
+        // By now the view has set out the page that the agent is on.
+        Stir::Since(_) if s.follow => {
+            s.follow = false;
+            let id = s.selected_session().map(|x| x.id.clone());
+            let at = id.and_then(|id| s.motion.borrow().garden.place(&id));
+            if let Some(at) = at {
+                s.camera.follow(at);
+            }
+        }
         Stir::Since(at) if clock - at >= STIR_SECONDS => {
             s.stir = Stir::Done;
             s.sprouts.clear();
@@ -654,6 +670,9 @@ fn on_key(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => s.move_selection(-1),
         Key::Down => s.move_selection(1),
         Key::Text(t) if t == " " => s.toggle_pause(),
+        Key::Text(t) if s.orbit() && (t == "+" || t == "=") => _ = s.camera.zoom(1.25, None),
+        Key::Text(t) if s.orbit() && t == "-" => _ = s.camera.zoom(0.8, None),
+        Key::Text(t) if s.orbit() && t == "0" => s.camera.reset(),
         _ => return false,
     }
     true

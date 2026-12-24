@@ -5,7 +5,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use rune::{Color, Cursor, El, Shape, canvas_with, canvas_with_live, el, text};
 
-use super::{Detail, State, theme::*};
+use super::{Detail, State, icons, theme::*};
 use crate::sampler::{Frame, Host, Member, Session, is_launcher};
 
 /// A subagent, or a process with everything beneath it.
@@ -771,31 +771,17 @@ fn choose(beads: &[Bead], most: usize) -> Vec<bool> {
     shown
 }
 
-/// What a node does, which picks its icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Glyph {
-    Spark,
-    Lens,
-    Globe,
-    Tick,
-    Shell,
-    Gear,
-    Plug,
-    Pen,
-    Fork,
-    Cube,
-}
-
-fn glyph(n: &Node) -> Glyph {
+/// The icon for what a node does.
+fn glyph(n: &Node) -> &'static rune::Icon {
     let kind = if n.agent { &n.detail } else { &n.name };
     let kind = kind.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| kind.contains(w));
     if has(&["review", "test", "verif", "lint", "check"]) {
-        Glyph::Tick
+        &icons::TICK
     } else if has(&["explore", "search", "investig", "plan", "guide"]) {
-        Glyph::Lens
+        &icons::LENS
     } else if has(&["web", "browser", "chrom", "fetch", "playwright"]) {
-        Glyph::Globe
+        &icons::GLOBE
     } else if has(&[
         "illustrator",
         "photoshop",
@@ -804,100 +790,21 @@ fn glyph(n: &Node) -> Glyph {
         "figma",
         "comfy",
     ]) {
-        Glyph::Pen
+        &icons::PEN
     } else if has(&["worker", "build", "cargo", "rustc", "make", "clang", "tsc"]) {
-        Glyph::Gear
+        &icons::GEAR
     } else if n.agent {
-        Glyph::Spark
+        &icons::SPARK
     } else if matches!(kind.as_str(), "sh" | "cmd" | "pwsh")
         || has(&["bash", "zsh", "fish", "powershell"])
     {
-        Glyph::Shell
+        &icons::SHELL
     } else if kind == "git" || kind == "gh" {
-        Glyph::Fork
+        &icons::FORK
     } else if has(&["mcp", "server", "bridge", "agents"]) {
-        Glyph::Plug
+        &icons::PLUG
     } else {
-        Glyph::Cube
-    }
-}
-
-impl Glyph {
-    /// Strokes within a unit circle.
-    fn strokes(self) -> Vec<Vec<[f32; 2]>> {
-        let dot = |x: f32, y: f32, r: f32| ring(x, y, r, 12);
-        match self {
-            Glyph::Spark => vec![
-                vec![[0.0, -0.95], [0.0, 0.95]],
-                vec![[-0.95, 0.0], [0.95, 0.0]],
-                vec![[-0.45, -0.45], [0.45, 0.45]],
-                vec![[-0.45, 0.45], [0.45, -0.45]],
-            ],
-            Glyph::Lens => vec![dot(-0.2, -0.2, 0.6), vec![[0.25, 0.25], [0.85, 0.85]]],
-            Glyph::Globe => vec![
-                ring(0.0, 0.0, 0.85, 20),
-                ellipse(0.0, 0.0, 0.36, 0.85, 16),
-                vec![[-0.85, 0.0], [0.85, 0.0]],
-            ],
-            Glyph::Tick => vec![vec![[-0.8, 0.05], [-0.22, 0.62], [0.85, -0.6]]],
-            Glyph::Shell => vec![
-                vec![[-0.75, -0.6], [-0.1, 0.0], [-0.75, 0.6]],
-                vec![[0.1, 0.62], [0.85, 0.62]],
-            ],
-            Glyph::Gear => {
-                let mut all = vec![dot(0.0, 0.0, 0.48)];
-                for i in 0..6 {
-                    let a = PI * i as f32 / 3.0;
-                    let at = |r: f32| [r * a.cos(), r * a.sin()];
-                    all.push(vec![at(0.55), at(0.95)]);
-                }
-                all
-            }
-            Glyph::Plug => vec![
-                vec![[-0.35, -0.9], [-0.35, -0.3]],
-                vec![[0.35, -0.9], [0.35, -0.3]],
-                vec![
-                    [-0.7, -0.3],
-                    [0.7, -0.3],
-                    [0.55, 0.3],
-                    [0.0, 0.5],
-                    [-0.55, 0.3],
-                    [-0.7, -0.3],
-                ],
-                vec![[0.0, 0.5], [0.0, 0.95]],
-            ],
-            Glyph::Pen => vec![
-                vec![
-                    [-0.8, 0.8],
-                    [-0.6, 0.15],
-                    [0.45, -0.85],
-                    [0.85, -0.45],
-                    [-0.15, 0.6],
-                    [-0.8, 0.8],
-                ],
-                vec![[0.15, -0.55], [0.55, -0.15]],
-            ],
-            Glyph::Fork => vec![
-                dot(-0.45, -0.65, 0.22),
-                dot(-0.45, 0.65, 0.22),
-                dot(0.55, -0.3, 0.22),
-                vec![[-0.45, -0.4], [-0.45, 0.4]],
-                vec![[0.55, -0.08], [0.3, 0.2], [-0.45, 0.3]],
-            ],
-            Glyph::Cube => vec![
-                vec![
-                    [0.0, -0.9],
-                    [0.78, -0.45],
-                    [0.78, 0.45],
-                    [0.0, 0.9],
-                    [-0.78, 0.45],
-                    [-0.78, -0.45],
-                    [0.0, -0.9],
-                ],
-                vec![[-0.78, -0.45], [0.0, 0.0], [0.78, -0.45]],
-                vec![[0.0, 0.0], [0.0, 0.9]],
-            ],
-        }
+        &icons::CUBE
     }
 }
 
@@ -955,8 +862,6 @@ struct Disc {
     light: Light,
     /// Subagents are solid and processes are rings.
     solid: bool,
-    /// Its icon. What stands for others shows their number instead.
-    glyph: Option<Glyph>,
     grown: f32,
 }
 
@@ -1101,7 +1006,6 @@ impl Crown {
                 r: t.r,
                 light: tone(busy),
                 solid: bead.is_some_and(|b| b.node.agent),
-                glyph: bead.map(|b| glyph(b.node)),
                 grown,
             });
             if s.camera.close()
@@ -1110,7 +1014,11 @@ impl Crown {
                 self.spots.push(caption(b, at, t.r, tone(busy)));
             }
             self.spots.push(match bead {
-                Some(b) => spot(s, x, b, at, t.r),
+                Some(b) => {
+                    let ink = ink_on(tone(busy), b.node.agent);
+                    let size = t.r * 1.26 * visible(grown);
+                    spot(s, x, b, at, t.r).child(rune::icon(glyph(b.node), size).color(ink))
+                }
                 None => more(x, &hidden, at, t.r, tone(busy)),
             });
         }
@@ -1207,12 +1115,13 @@ fn cover(canvas: El) -> El {
     canvas.absolute(0.0, 0.0).w_full().h_full().a11y_hidden()
 }
 
-fn shown(grown: f32) -> f32 {
+/// How much of a disc shows once its line has reached it.
+fn visible(grown: f32) -> f32 {
     ((grown - 0.6) / 0.4).clamp(0.0, 1.0)
 }
 
 fn draw(s: Shape, d: &Disc) -> Shape {
-    let k = shown(d.grown);
+    let k = visible(d.grown);
     if k <= 0.0 {
         return s;
     }
@@ -1224,20 +1133,11 @@ fn draw(s: Shape, d: &Disc) -> Shape {
         (Light::Dim, true) => (0x8d7657ff, 0xa58c69ff),
         (Light::Dim, false) => (0x15100cff, 0xc9a57ca0),
     };
-    let mut s = s.fill(circle(x, y, r, 32), Color::srgba(face)).stroke(
+    s.fill(circle(x, y, r, 32), Color::srgba(face)).stroke(
         ring(x, y, r, 32),
         1.1,
         Color::srgba(rim),
-    );
-    if let Some(glyph) = d.glyph {
-        let size = r * 0.5;
-        let ink = ink_on(d.light, d.solid);
-        for line in glyph.strokes() {
-            let line = line.iter().map(|p| [x + p[0] * size, y + p[1] * size]);
-            s = s.stroke(line.collect::<Vec<_>>(), (r * 0.11).max(0.9), ink);
-        }
-    }
-    s
+    )
 }
 
 /// What can be hovered and pressed on a disc.
@@ -1570,15 +1470,16 @@ mod tests {
                 agent,
                 ..Default::default()
             })
+            .name
         };
-        assert_eq!(of(true, "general-purpose"), Glyph::Spark);
-        assert_eq!(of(true, "Explore"), Glyph::Lens);
-        assert_eq!(of(true, "web-fetch"), Glyph::Globe);
-        assert_eq!(of(false, "bash"), Glyph::Shell);
-        assert_eq!(of(false, "blender-mcp"), Glyph::Pen);
-        assert_eq!(of(false, "comfy-mcp"), Glyph::Pen);
-        assert_eq!(of(false, "md-mcp"), Glyph::Plug);
-        assert_eq!(of(false, "ffmpeg"), Glyph::Cube);
+        assert_eq!(of(true, "general-purpose"), "spark");
+        assert_eq!(of(true, "Explore"), "lens");
+        assert_eq!(of(true, "web-fetch"), "globe");
+        assert_eq!(of(false, "bash"), "shell");
+        assert_eq!(of(false, "blender-mcp"), "pen");
+        assert_eq!(of(false, "comfy-mcp"), "pen");
+        assert_eq!(of(false, "md-mcp"), "plug");
+        assert_eq!(of(false, "ffmpeg"), "cube");
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod backdrop;
 mod camera;
 mod demo;
 mod fmt;
+mod icons;
 mod inspector;
 mod monitor;
 mod orbit;
